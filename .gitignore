@@ -1,0 +1,8 @@
+# Local private configuration (contains personal API keys, endpoints, and private model slugs)
+skills/*/profiles.json
+
+# OS / Editor clutter
+.DS_Store
+Thumbs.db
+*.tmp
+*.log

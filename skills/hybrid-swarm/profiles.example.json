@@ -1,0 +1,129 @@
+{
+  "runStoreDir": "~/.gemini/hybrid-swarm/runs",
+  "ledgerStoreDir": "~/.gemini/hybrid-swarm/ledgers",
+  "defaultIdleTimeoutSec": 600,
+  "binaries": {
+    "codex": "codex",
+    "agy": "agy"
+  },
+  "agents": {
+    "neon": {
+      "backend": "antigravity",
+      "model": "Gemini Neon (High)",
+      "description": "Coordinator, design/plan author, bug triage, test designer, independent Code Reviewer, and thin Swarm proxy host"
+    },
+    "helium": {
+      "backend": "antigravity",
+      "model": "Gemini Helium (Medium)",
+      "description": "Low-cost periodic Swarm health monitor"
+    },
+    "astra": {
+      "backend": "codex",
+      "model": "gpt-5.3-codex",
+      "effort": "high",
+      "sandbox": "workspace-write",
+      "approvalPolicy": "never",
+      "trust": true,
+      "skipGitRepoCheck": true,
+      "subagents": false,
+      "idleTimeoutSec": 600,
+      "description": "Primary Codex CLI worker: read-only plan review, feature implementation, and test-failure fixes"
+    },
+    "sol": {
+      "backend": "codex",
+      "model": "gpt-5-codex-mini",
+      "effort": "high",
+      "sandbox": "workspace-write",
+      "approvalPolicy": "never",
+      "trust": true,
+      "skipGitRepoCheck": true,
+      "subagents": false,
+      "idleTimeoutSec": 600,
+      "description": "Secondary Codex CLI worker: targeted Code Review defect fixes"
+    },
+    "agy_tester": {
+      "backend": "agy",
+      "modelProvider": "gemini",
+      "model": "gemini-2.5-flash",
+      "registerCustomModel": true,
+      "effort": "high",
+      "apiKey": "",
+      "baseUrl": "",
+      "apiKeyEnvs": ["SWARM_AGY_API_KEY", "GEMINI_API_KEY"],
+      "baseUrlEnvs": ["SWARM_AGY_BASE_URL", "GOOGLE_GEMINI_BASE_URL"],
+      "toolPermission": "always-proceed",
+      "allowNonWorkspaceAccess": true,
+      "dangerouslySkipPermissions": true,
+      "idleTimeoutSec": 600,
+      "description": "Antigravity CLI worker using a Gemini API key or custom Gemini-compatible endpoint for testing & regression"
+    }
+  },
+  "tasks": {
+    "design_plan": {
+      "agent": "neon",
+      "phase": "design",
+      "description": "Overall & detailed design plan authoring"
+    },
+    "plan_review": {
+      "agent": "astra",
+      "phase": "design",
+      "sandbox": "read-only",
+      "description": "Read-only plan review (never modifies repository files)"
+    },
+    "plan_refine": {
+      "agent": "neon",
+      "phase": "design",
+      "description": "Plan refinement incorporating review feedback"
+    },
+    "test_design": {
+      "agent": "neon",
+      "phase": "design",
+      "description": "Test strategy, test matrix, and regression scope authoring"
+    },
+    "implement": {
+      "agent": "astra",
+      "phase": "dev",
+      "sandbox": "workspace-write",
+      "description": "Primary code implementation"
+    },
+    "test_regression": {
+      "agent": "agy_tester",
+      "phase": "verify",
+      "description": "Test execution, edge-case authoring, and regression verification"
+    },
+    "bug_triage": {
+      "agent": "neon",
+      "phase": "verify",
+      "description": "Deep root-cause bug investigation and triage"
+    },
+    "fix_test_failure": {
+      "agent": "astra",
+      "phase": "dev",
+      "sandbox": "workspace-write",
+      "description": "Fix failing tests (resumes the original implement session)"
+    },
+    "code_review": {
+      "agent": "neon",
+      "phase": "review",
+      "description": "Independent Code Review (initial & final gate)"
+    },
+    "fix_review_defect": {
+      "agent": "sol",
+      "phase": "review",
+      "sandbox": "workspace-write",
+      "description": "Targeted fixes for Code Review findings"
+    },
+    "monitor": {
+      "agent": "helium",
+      "phase": "ops",
+      "intervalSec": 300,
+      "description": "Periodic 5-minute Swarm health and liveness monitoring"
+    }
+  },
+  "roleAliases": {
+    "coder": "implement",
+    "tester": "test_regression",
+    "fixer": "fix_review_defect",
+    "reviewer": "plan_review"
+  }
+}

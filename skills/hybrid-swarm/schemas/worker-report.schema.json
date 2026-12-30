@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HybridSwarmWorkerReport",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "status",
+    "summary",
+    "files_changed",
+    "commands_run",
+    "risks_or_blockers"
+  ],
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["done", "blocked", "needs_input"]
+    },
+    "summary": {
+      "type": "string",
+      "description": "Concise summary of what was implemented, tested, or fixed."
+    },
+    "files_changed": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Relative paths of files created, edited, or deleted."
+    },
+    "commands_run": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["command", "outcome"],
+        "properties": {
+          "command": { "type": "string" },
+          "outcome": { "type": "string" }
+        }
+      },
+      "description": "Build, lint, or test commands executed and their observed outcomes."
+    },
+    "risks_or_blockers": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Remaining risks, failing cases, or blockers."
+    }
+  }
+}

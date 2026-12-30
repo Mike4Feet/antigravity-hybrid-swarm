@@ -1,0 +1,14 @@
+{
+  "name": "hybrid-swarm",
+  "displayName": "Hybrid Swarm Orchestrator",
+  "description": "Two-layer (agents + tasks), dual-backend Antigravity Swarm orchestrator bridging Antigravity (Coordinator, Verifier, Monitor) with Codex CLI and Antigravity CLI (custom Gemini API) workers, featuring JIT spawning, live progress tracking, 0-token idle watchdog, and isolated session cleanup.",
+  "version": "0.2.0",
+  "homepage": "https://github.com/Mike4Feet/antigravity-hybrid-swarm",
+  "repository": "https://github.com/Mike4Feet/antigravity-hybrid-swarm",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/swarm 使用 hybrid-swarm 实现：<你的需求或任务目标>",
+    "运行 hybrid-swarm 的 doctor、tasks 和 active 检查配置与运行状态",
+    "查看 hybrid-swarm 的 ledgers 并清理指定 swarm_id 的外部 CLI 临时会话"
+  ]
+}

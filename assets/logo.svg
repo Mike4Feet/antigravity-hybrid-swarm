@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="neon" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4F46E5"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="astra" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="tester" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#EF4444"/>
+    </linearGradient>
+  </defs>
+  <rect x="10" y="10" width="108" height="108" rx="24" fill="#0F172A" stroke="url(#neon)" stroke-width="4"/>
+  <!-- Coordinator/Verifier (top) -->
+  <circle cx="64" cy="34" r="11" fill="url(#neon)"/>
+  <!-- Pipeline links -->
+  <path d="M55 42 L34 68 M73 42 L94 68 M44 76 L84 76 M42 84 L64 98 L86 84" fill="none" stroke="#94A3B8" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Coder (Codex 6.3-Astra) -->
+  <circle cx="34" cy="76" r="10" fill="url(#astra)"/>
+  <!-- Tester (agy 3rd-party API) -->
+  <circle cx="94" cy="76" r="10" fill="url(#tester)"/>
+  <!-- Fixer (Codex 6.2-Sol) -->
+  <circle cx="64" cy="98" r="9" fill="#A855F7"/>
+  <!-- Terminal glyph in Neon node -->
+  <path d="M59 31 L63 34 L59 37 M65 37 L69 37" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
