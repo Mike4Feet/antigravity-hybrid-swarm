@@ -27,7 +27,7 @@
       "skipGitRepoCheck": true,
       "subagents": false,
       "idleTimeoutSec": 600,
-      "description": "Primary Codex CLI worker: read-only plan review, feature implementation, and test-failure fixes"
+      "description": "Primary Codex CLI worker: read-only plan review and primary feature development"
     },
     "sol": {
       "backend": "codex",
@@ -39,7 +39,7 @@
       "skipGitRepoCheck": true,
       "subagents": false,
       "idleTimeoutSec": 600,
-      "description": "Secondary Codex CLI worker: targeted Code Review defect fixes"
+      "description": "Secondary Codex CLI worker: test-failure fixes and targeted Code Review defect fixes"
     },
     "agy_tester": {
       "backend": "agy",
@@ -97,10 +97,10 @@
       "description": "Deep root-cause bug investigation and triage"
     },
     "fix_test_failure": {
-      "agent": "astra",
+      "agent": "sol",
       "phase": "dev",
       "sandbox": "workspace-write",
-      "description": "Fix failing tests (resumes the original implement session)"
+      "description": "Fix failing tests (seamlessly resumes the implement or prior fixer Codex session)"
     },
     "code_review": {
       "agent": "neon",
@@ -111,7 +111,7 @@
       "agent": "sol",
       "phase": "review",
       "sandbox": "workspace-write",
-      "description": "Targeted fixes for Code Review findings"
+      "description": "Targeted fixes for Code Review findings (resumes prior fixer or implement Codex session)"
     },
     "monitor": {
       "agent": "helium",

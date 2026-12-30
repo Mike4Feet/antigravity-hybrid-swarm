@@ -18,8 +18,9 @@ Native Antigravity Swarm gives you isolated Git worktrees (`workspace: "share"`)
   - Keep your **Antigravity Desktop App** signed in with your official Google account while your `agy` testing worker routes through a separate **Gemini API key or custom Gemini-compatible endpoint**.
   - Dynamically injects an ephemeral `--settings` file and child-process `env` — never touches `~/.gemini/antigravity-cli/settings.json` and never falls back to your official OAuth account.
   - API keys are passed in memory only and masked across all logs and run artifacts.
-- **Full Multi-Turn Context (`resume --run`)**:
+- **Full Multi-Turn & Cross-Model Context (`resume --run`)**:
   - Both Codex (`codex exec resume`) and `agy` (`--conversation`) preserve full conversation memory and prompt cache across multi-round plan reviews, test-failure fixes, and post-review regressions.
+  - `fixer-1` (`sol`) can seamlessly take over `coder-1`'s (`astra`) Codex session via cross-model `resume --run <CODER_RUN_ID> --task fix_test_failure|fix_review_defect`, keeping full development context while offloading fixes to the secondary model.
 - **Zero-Token Idle Watchdog + Live Progress Tracking (`active`)**:
   - Built-in Node.js watchdog monitors stdout/stderr activity with **0 LLM tokens**, killing genuinely hung process trees (`exit 124`) without false-killing long builds/tests.
   - `active` command reports real-time elapsed time, last activity age, and latest tool/command event for both Proxy Worker heartbeats and the 5-minute Monitor.
@@ -42,20 +43,20 @@ Phase A — Design & Multi-Round Plan Review (optional for tiny tasks)
   Coordinator (Antigravity Neon)  ──► plan_refine + test_design
 
 Phase B — JIT Dev, Test/Regression, Bug Triage & Code Review
-  coder-1 (Codex CLI, workspace="share") ──► implement
+  coder-1 (Codex CLI `astra`, workspace="share") ──► implement (production code + compile check only)
         │
         ▼
-  tester-1 (agy CLI + Gemini/3rd-party API) ──► test_regression
-        ├─ FAIL (clear)   ──► coder-1 (`resume`) ──► tester-1 (`resume`)
-        ├─ FAIL (complex) ──► Neon `bug_triage` ──► coder-1 (`resume`) ──► tester-1 (`resume`)
+  tester-1 (agy CLI + Gemini/3rd-party API) ──► test_regression (implements test_design & runs suites)
+        ├─ FAIL (clear)   ──► fixer-1 (Codex CLI `sol`, cross-model `resume`) ──► tester-1 (`resume`)
+        ├─ FAIL (complex) ──► Neon `bug_triage` ──► fixer-1 (`sol`, `resume`) ──► tester-1 (`resume`)
         ▼ PASS
   verifier (Antigravity Neon) ──► Independent Code Review (`code_review`)
-        ├─ CHANGES_REQUESTED ──► fixer-1 (Codex CLI) ──► tester-1 (`resume`) ──► verifier
+        ├─ CHANGES_REQUESTED ──► fixer-1 (Codex CLI `sol`, `resume`) ──► tester-1 (`resume`) ──► verifier
         ▼ VERIFIED
   Coordinator merges verified worktree & runs `cleanup --swarm-id <SWARM_ID>`
 
 Ops (Background)
-  monitor (Antigravity Helium) checks Swarm status + `active` every 5 minutes
+  monitor (Antigravity Helium) posts last 5 timestamped progress lines via `active --tail 5` every 5 minutes (no `@mention` on healthy heartbeats -> 0 extra Neon tokens)
 ```
 
 ---

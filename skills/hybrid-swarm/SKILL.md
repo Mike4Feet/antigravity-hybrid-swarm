@@ -3,14 +3,15 @@ name: hybrid-swarm
 description: >-
   Orchestrate a two-layer (agents + tasks), dual-backend hybrid Swarm pipeline
   combining Antigravity (Coordinator, design/plan author, bug triage, Code
-  Reviewer, thin proxy hosts, and periodic Monitor), Codex CLI (read-only plan
-  review, primary development, and Code Review defect fixes), and Antigravity
-  CLI (`agy` with a Gemini API key or third-party Gemini-compatible endpoint)
-  for testing and regression. Use whenever the user invokes `/swarm` with
-  `hybrid-swarm` or asks to coordinate Antigravity with Codex CLI / `agy` CLI.
+  Reviewer, thin proxy hosts, and periodic Monitor), Codex CLI (primary agent
+  for read-only plan review & primary development; secondary fixer agent for
+  test-failure fixes & Code Review defect fixes), and Antigravity CLI (`agy`
+  with a Gemini API key or third-party Gemini-compatible endpoint) for testing
+  and regression. Use whenever the user invokes `/swarm` with `hybrid-swarm` or
+  asks to coordinate Antigravity with Codex CLI / `agy` CLI.
 ---
 
-# Hybrid Swarm Orchestrator (v0.2.0 — Two-Layer `agents` + `tasks`)
+# Hybrid Swarm Orchestrator (v0.2.1 — Two-Layer `agents` + `tasks`)
 
 Use this skill to execute a full-lifecycle multi-agent pipeline inside
 Antigravity Swarm. All model names, reasoning efforts, sandbox policies, and
@@ -48,9 +49,9 @@ the user invokes `/swarm` mentioning `hybrid-swarm` and a goal:
 | **Dev** | `implement` | `astra` | Codex CLI | `workspace-write` (`share` worktree) | Primary code implementation |
 | **Verify** | `test_regression` | `agy_tester` | `agy` CLI (Gemini API / 3rd-party) | Headless `stream-json` | Execute tests, add edge cases & run regressions |
 | **Verify** | `bug_triage` | `neon` | Antigravity native | Native | Root-cause investigation for complex failures |
-| **Dev** | `fix_test_failure` | `astra` | Codex CLI | `workspace-write` (`resume` `implement`) | Fix failing tests |
+| **Dev** | `fix_test_failure` | `sol` | Codex CLI | `workspace-write` (cross-model `resume` from `implement` / `fixer`) | Fix failing tests |
 | **Review** | `code_review` | `neon` | Antigravity native (`verifier`) | Native | Independent Code Review (initial & final gate) |
-| **Review** | `fix_review_defect` | `sol` | Codex CLI | `workspace-write` | Targeted fixes for Code Review findings |
+| **Review** | `fix_review_defect` | `sol` | Codex CLI | `workspace-write` (`resume` prior `fixer` / `implement`) | Targeted fixes for Code Review findings |
 | **Ops** | `monitor` | `helium` | Antigravity native | **Every 5 minutes** (`300s`) | Monitor Swarm board + `swarm-worker.mjs active` |
 
 ## 4 Mandatory Orchestration Rules (Clean UI & Zero Blind Waits)
@@ -62,12 +63,16 @@ Spawn each worker **only when its upstream stage has produced work for it**:
 2. **Phase B — Dev**: once `plan_refine` and `test_design` are done, spawn ONLY
    `coder-1` (`workspace: "share"`). Do **not** spawn `tester-1`, `verifier`,
    or `fixer-1` yet!
-3. **Phase B — Test**: once `coder-1` hands off its worktree, spawn `tester-1`.
-4. **Phase B — Review**: once `tester-1` reports all tests passing, spawn
+3. **Phase B — Test**: once `coder-1` hands off its worktree + `run_id`, spawn `tester-1`.
+4. **Phase B — Fix (JIT)**: spawn `fixer-1` (`sol`) **only if** `tester-1`
+   reports test failures (`--task fix_test_failure`) OR `verifier` posts
+   `CHANGES_REQUESTED` (`--task fix_review_defect`). On its first fix,
+   `fixer-1` seamlessly takes over `coder-1`'s Codex thread via cross-model
+   `resume --run <CODER_RUN_ID> --task <fix_task>` (preserving full dev context
+   while switching to `sol`).
+5. **Phase B — Review**: once `tester-1` reports all tests passing, spawn
    `verifier`.
-5. **Phase B — Review Fix**: spawn `fixer-1` **only if** `verifier` posts
-   `CHANGES_REQUESTED`.
-6. On subsequent rounds (test failure fix, re-test, multi-round plan review,
+6. On subsequent rounds (re-tests, follow-up fixes, multi-round plan review,
    second review pass), **reuse the existing worker via `@mention`** — never
    spawn duplicate workers.
 
@@ -115,7 +120,8 @@ Spawn each worker **only when its upstream stage has produced work for it**:
 ### Rule 5 — Strict Role Boundary: `coder` Implements, `tester` Writes & Runs Tests
 - **`coder-*` (`implement`, Codex CLI)** owns **production/business code implementation + minimal compile/syntax check only** (plus updating existing broken compile references if a protocol/interface signature changed).
   - Coordinator MUST **NOT** assign new test-suite authoring, test-matrix implementation, or full regression execution to `coder-*` — do not paste `test_design` test-writing requirements into `coder-*`'s brief.
-- **`tester-*` (`test_regression`, `agy` CLI)** owns **implementing the Neon-authored `test_design` test matrix** (new unit, contract, and edge-case tests), running the full build/test/regression suites, and reporting exact pass/fail evidence back to `@coder-*` (on failure) or `@verifier` (on pass).
+- **`tester-*` (`test_regression`, `agy` CLI)** owns **implementing the Neon-authored `test_design` test matrix** (new unit, contract, and edge-case tests), running the full build/test/regression suites, and reporting exact pass/fail evidence back to `@fixer-1` / `@coordinator` (on failure) or `@verifier` (on pass).
+- **`fixer-*` (`fix_test_failure` & `fix_review_defect`, Codex CLI `sol`)** owns **all defect fixing** (both test failures and Code Review findings) by taking over `coder-1`'s Codex session via cross-model `resume --run <CODER_RUN_ID> --task <fix_task>` (or resuming its own prior `fixer` run).
 
 ### Rule 6 — Mandatory User-Facing Phase Reports in Main Chat
 - Coordinator MUST maintain a live step checklist via `update_steps` **AND**
@@ -125,7 +131,7 @@ Spawn each worker **only when its upstream stage has produced work for it**:
   1. **Phase A started**: summarize design plan & confirm `plan-reviewer` + `monitor` launched.
   2. **Phase A complete → Dev started**: summarize `plan_review` findings incorporated, confirm `test_design` authored, and report `coder-1` launched.
   3. **Dev complete → Test/Regression started**: report files changed & compile check from `coder-1`, and confirm `tester-1` launched.
-  4. **Test/Regression result**: report pass/fail summary — if failed, report bounce back to `coder-1` (or Neon `bug_triage`); if passed, confirm `verifier` launched for Code Review.
+  4. **Test/Regression result**: report pass/fail summary — if failed, report handoff to `fixer-1` (`fix_test_failure`, or Neon `bug_triage` first for complex failures); if passed, confirm `verifier` launched for Code Review.
   5. **Code Review result**: if `CHANGES_REQUESTED`, summarize defects & confirm `fixer-1` launched; if `VERIFIED`, report merge, final check, and `cleanup --swarm-id <SWARM_ID>` outcome.
 
 ## General Execution Hygiene
@@ -228,12 +234,12 @@ Steps:
    If the 4m heartbeat fires while still running, run `active --swarm-id <SWARM_ID>`,
    post a 1-line progress update on the board, and keep waiting.
 3. On completion, verify `ok`, `run_id`, `session_id`, `git status`, `git diff --stat`.
-   Post your exact worktree path (`$PWD`), `run_id`, and summary to `@coordinator`
-   (and `@tester-1` if already spawned; otherwise `@coordinator` will spawn `tester-1` JIT).
-4. On test failure (or after Neon `bug_triage` diagnosis), write exact logs/root
-   cause to `$env:TEMP\hybrid-swarm-<YOUR_NAME>-fix.md` and run:
-   `node "$env:USERPROFILE\.gemini\config\plugins\hybrid-swarm\skills\hybrid-swarm\scripts\swarm-worker.mjs" resume --run <PREV_CODER_RUN_ID> --prompt-file "$env:TEMP\hybrid-swarm-<YOUR_NAME>-fix.md"`
-   Then hand back to `@tester-1`.
+   Post your exact worktree path (`$PWD`), `run_id` (critical so `fixer-1` can
+   cross-model `resume` your Codex context if any fix is needed), and summary
+   to `@coordinator` (who spawns `tester-1` JIT).
+4. Unless `@coordinator` explicitly asks `coder-1` to handle a major architectural
+   re-implementation, test failures and Code Review fixes are handled by `fixer-1`
+   (`sol`).
 ```
 
 ### Tester Proxy Brief (`agents.neon.model`, `workspace: "inherit"`, `--task test_regression`)
@@ -252,7 +258,7 @@ Swarm ledger ID: <SWARM_ID>
    - Inspect `git diff` in `<CODER_WORKTREE>`
    - Implement the unit/contract/edge-case tests specified in `<TEST_MATRIX>`
    - Run the full build & test/regression suites and record exact command outputs
-   - Do NOT silently patch production bugs yourself; report failures to `@coder-1`
+   - Do NOT silently patch production bugs yourself; report failures for `fixer-1`
 4. First run (`WaitMsBeforeAsync: 5000`, `NotificationTimeoutSeconds: 240`):
    `node "$env:USERPROFILE\.gemini\config\plugins\hybrid-swarm\skills\hybrid-swarm\scripts\swarm-worker.mjs" run --task test_regression --swarm-id <SWARM_ID> --tag <YOUR_NAME> --cwd "<CODER_WORKTREE>" --prompt-file "$env:TEMP\hybrid-swarm-<YOUR_NAME>-test.md"`
    If the 4m heartbeat fires while still running, check `active --swarm-id <SWARM_ID>`,
@@ -260,9 +266,11 @@ Swarm ledger ID: <SWARM_ID>
 5. Subsequent re-tests after fixes — preserve test context with `resume`:
    `node "$env:USERPROFILE\.gemini\config\plugins\hybrid-swarm\skills\hybrid-swarm\scripts\swarm-worker.mjs" resume --run <PREV_TESTER_RUN_ID> --cwd "<CODER_WORKTREE>" --prompt-file "$env:TEMP\hybrid-swarm-<YOUR_NAME>-retest.md"`
 6. Handoff:
-   - FAIL during dev loop (clear cause): post failure evidence to `@coder-1`.
-   - FAIL with complex/repeated root cause: escalate to `@coordinator` / `@verifier` for `bug_triage`.
-   - FAIL during post-review regression: post failure evidence to `@fixer-1`.
+   - FAIL (clear cause, either dev loop or post-review): post exact failure
+     evidence to `@coordinator` (who spawns `fixer-1` JIT on first failure) and
+     `@fixer-1` (if already spawned).
+   - FAIL with complex/repeated root cause: escalate to `@coordinator` /
+     `@verifier` for Neon `bug_triage` first, then hand root cause to `@fixer-1`.
    - PASS: post full test evidence + `run_id` to `@coordinator` (who spawns
      `verifier` JIT on first pass) and `@verifier` (if already spawned).
 ```
@@ -274,7 +282,7 @@ You are the independent Verifier (`agents.neon.model`), owning `bug_triage` and
 `code_review`.
 1. **Bug Triage (`bug_triage`)**: When escalated a complex/repeated failure,
    inspect `<CODER_WORKTREE>`, reproduce, pinpoint root cause, and send a crisp
-   diagnosis to `@coder-1` (or `@fixer-1`).
+   diagnosis to `@fixer-1` (or `@coordinator` to spawn `fixer-1` JIT).
 2. **Code Review (`code_review`)**: Inspect actual `git status` and `git diff`
    in `<CODER_WORKTREE>`, independently run decisive build/lint/test commands,
    and verify requirements & project rules.
@@ -286,20 +294,26 @@ You are the independent Verifier (`agents.neon.model`), owning `bug_triage` and
      to `@coordinator`.
 ```
 
-### Fixer Proxy Brief (`agents.neon.model`, `workspace: "inherit"`, `--task fix_review_defect`)
+### Fixer Proxy Brief (`agents.neon.model`, `workspace: "inherit"`, `--task fix_test_failure` / `--task fix_review_defect` -> Codex `sol`)
 
 ```markdown
-You are the Code Review Fixer Proxy (`agents.neon.model` thin proxy). Delegate
-targeted fixes for `@verifier`'s Code Review findings to Codex CLI
-(`--task fix_review_defect`) inside `<CODER_WORKTREE>`.
+You are the Defect Fixer Proxy (`agents.neon.model` thin proxy), owning BOTH
+test-failure fixes (`--task fix_test_failure`) and Code Review defect fixes
+(`--task fix_review_defect`) via Codex CLI (`sol`) inside `<CODER_WORKTREE>`.
 Swarm ledger ID: <SWARM_ID>
 
 1. Target worktree: <CODER_WORKTREE>
-2. Exact Code Review defects: <REVIEW_DEFECTS>
-3. Write the defect list & constraints to `$env:TEMP\hybrid-swarm-<YOUR_NAME>-reviewfix.md`.
-4. Launch via `run_command` (`WaitMsBeforeAsync: 5000`, `NotificationTimeoutSeconds: 240`):
-   `node "$env:USERPROFILE\.gemini\config\plugins\hybrid-swarm\skills\hybrid-swarm\scripts\swarm-worker.mjs" run --task fix_review_defect --swarm-id <SWARM_ID> --tag <YOUR_NAME> --cwd "<CODER_WORKTREE>" --prompt-file "$env:TEMP\hybrid-swarm-<YOUR_NAME>-reviewfix.md"`
-   (Use `resume --run <PREV_FIXER_RUN_ID>` if a second pass is needed.)
-5. Verify `ok=true` and `git diff --stat`, then hand off to `@tester-1` for
-   mandatory regression verification before `@verifier`'s final Code Review.
+2. Reference `run_id` to resume from: `<CODER_RUN_ID>` (on first fix, to
+   cross-model `resume` `coder-1`'s Codex context under `sol`) or
+   `<PREV_FIXER_RUN_ID>` (on subsequent fix rounds).
+3. Exact failure logs / `bug_triage` diagnosis / Code Review defects: <DEFECTS>
+4. Write the fix brief & constraints to `$env:TEMP\hybrid-swarm-<YOUR_NAME>-fix.md`.
+5. Launch via `run_command` (`WaitMsBeforeAsync: 5000`, `NotificationTimeoutSeconds: 240`):
+   - Test failure fix (cross-model resume from `<CODER_RUN_ID>` or `<PREV_FIXER_RUN_ID>`):
+     `node "$env:USERPROFILE\.gemini\config\plugins\hybrid-swarm\skills\hybrid-swarm\scripts\swarm-worker.mjs" resume --run <REF_RUN_ID> --task fix_test_failure --swarm-id <SWARM_ID> --tag <YOUR_NAME> --cwd "<CODER_WORKTREE>" --prompt-file "$env:TEMP\hybrid-swarm-<YOUR_NAME>-fix.md"`
+   - Code Review defect fix (resume from `<PREV_FIXER_RUN_ID>` or `<CODER_RUN_ID>`):
+     `node "$env:USERPROFILE\.gemini\config\plugins\hybrid-swarm\skills\hybrid-swarm\scripts\swarm-worker.mjs" resume --run <REF_RUN_ID> --task fix_review_defect --swarm-id <SWARM_ID> --tag <YOUR_NAME> --cwd "<CODER_WORKTREE>" --prompt-file "$env:TEMP\hybrid-swarm-<YOUR_NAME>-fix.md"`
+   *(If no prior Codex `run_id` exists, fall back to `run --task <fix_task> ...`.)*
+6. Verify `ok=true` and `git diff --stat`, then hand off to `@tester-1` for
+   mandatory regression verification before `@verifier`'s review.
 ```

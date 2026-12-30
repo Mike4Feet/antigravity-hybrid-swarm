@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * swarm-worker.mjs (v0.2.0)
+ * swarm-worker.mjs (v0.2.1)
  *
  * Zero-dependency dual-backend runner with two-layer (`agents` + `tasks`) routing
  * bridging Antigravity Swarm to:

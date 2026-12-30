@@ -2,7 +2,7 @@
   "name": "hybrid-swarm",
   "displayName": "Hybrid Swarm Orchestrator",
   "description": "Two-layer (agents + tasks), dual-backend Antigravity Swarm orchestrator bridging Antigravity (Coordinator, Verifier, Monitor) with Codex CLI and Antigravity CLI (custom Gemini API) workers, featuring JIT spawning, live progress tracking, 0-token idle watchdog, and isolated session cleanup.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "homepage": "https://github.com/Mike4Feet/antigravity-hybrid-swarm",
   "repository": "https://github.com/Mike4Feet/antigravity-hybrid-swarm",
   "logo": "assets/logo.svg",
