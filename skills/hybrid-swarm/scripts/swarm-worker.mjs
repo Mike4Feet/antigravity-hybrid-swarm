@@ -407,12 +407,67 @@ function removeRunningMarker(runDir) {
   }
 }
 
-function readLastFormattedEvent(eventsPath, backend) {
-  if (!fs.existsSync(eventsPath)) return { lastActivityMs: null, summary: '(no events yet)' };
+function formatLocalTimestamp(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return [
+    date.getFullYear(),
+    '-',
+    pad(date.getMonth() + 1),
+    '-',
+    pad(date.getDate()),
+    ' ',
+    pad(date.getHours()),
+    ':',
+    pad(date.getMinutes()),
+    ':',
+    pad(date.getSeconds()),
+  ].join('');
+}
+
+function summarizeCommandPreview(cmd) {
+  if (!cmd) return '';
+  const encMatch = cmd.match(/-EncodedCommand\s+([A-Za-z0-9+/=]+)/i);
+  if (encMatch) {
+    try {
+      const decoded = Buffer.from(encMatch[1], 'base64')
+        .toString('utf16le')
+        .replace(/^\uFEFF/, '')
+        .replace(/\r?\n+/g, '; ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (decoded.length > 0) {
+        return `pwsh: ${truncate(decoded, 110)}`;
+      }
+    } catch {
+      // fall through to raw preview
+    }
+  }
+  return truncate(cmd.replace(/\s+/g, ' ').trim(), 120);
+}
+
+function extractReasoningHeadline(text) {
+  if (!text || typeof text !== 'string') return null;
+  const boldMatches = [...text.matchAll(/\*\*([^*]+)\*\*/g)]
+    .map((m) => m[1].trim())
+    .filter(Boolean);
+  if (boldMatches.length > 0) {
+    return truncate(boldMatches[boldMatches.length - 1], 100);
+  }
+  const firstLine = text
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .find(Boolean);
+  return firstLine ? truncate(firstLine, 100) : null;
+}
+
+function readActiveProgress(eventsPath, backend) {
+  if (!fs.existsSync(eventsPath)) {
+    return { lastActivityMs: null, stepLabel: '-', focus: null, summary: '(no events yet)' };
+  }
   try {
     const stat = fs.statSync(eventsPath);
     const size = stat.size;
-    const readSize = Math.min(size, 16384);
+    const readSize = Math.min(size, 65536);
     const fd = fs.openSync(eventsPath, 'r');
     const buf = Buffer.alloc(readSize);
     fs.readSync(fd, buf, 0, readSize, Math.max(0, size - readSize));
@@ -422,20 +477,65 @@ function readLastFormattedEvent(eventsPath, backend) {
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean);
+
+    let lastStep = null;
+    let lastFocus = null;
+    let lastSummary = null;
+
     for (let i = lines.length - 1; i >= 0; i--) {
+      let ev;
       try {
-        const ev = JSON.parse(lines[i]);
-        const formatted = backend === 'agy' ? formatAgyEvent(ev) : formatCodexEvent(ev);
-        if (formatted) {
-          return { lastActivityMs: stat.mtimeMs, summary: formatted };
-        }
+        ev = JSON.parse(lines[i]);
       } catch {
-        // skip partial first line
+        continue;
       }
+
+      if (backend === 'agy') {
+        if (lastStep === null && ev.step_update?.step_index !== undefined) {
+          lastStep = `#${ev.step_update.step_index}`;
+        }
+        if (!lastFocus && ev.step_update?.step_type === 'tool') {
+          const tname = ev.step_update.tool_name || ev.step_update.tool_info?.name;
+          const cmdArg = ev.step_update.tool_info?.parameters?.CommandLine;
+          if (tname) {
+            lastFocus = cmdArg ? `${tname}: ${summarizeCommandPreview(cmdArg)}` : tname;
+          }
+        }
+        if (!lastSummary) {
+          const formatted = formatAgyEvent(ev);
+          if (formatted) lastSummary = formatted;
+        }
+      } else {
+        // Codex JSONL
+        if (lastStep === null && ev.item?.id) {
+          const m = String(ev.item.id).match(/(\d+)$/);
+          lastStep = m ? `#${m[1]}` : String(ev.item.id);
+        }
+        if (!lastFocus && ev.item?.type === 'reasoning' && ev.item.text) {
+          lastFocus = extractReasoningHeadline(ev.item.text);
+        }
+        if (!lastSummary) {
+          if (ev.item?.type === 'command_execution' && ev.item.command) {
+            const state = ev.type === 'item.started' ? 'start' : `done exit=${ev.item.exit_code ?? '?'}`;
+            lastSummary = `[codex][cmd:${state}] ${summarizeCommandPreview(ev.item.command)}`;
+          } else {
+            const formatted = formatCodexEvent(ev);
+            if (formatted) lastSummary = formatted;
+          }
+        }
+      }
+
+      if (lastStep !== null && lastFocus && lastSummary) break;
     }
-    return { lastActivityMs: stat.mtimeMs, summary: '(waiting for first formatted event)' };
+
+    return {
+      lastActivityMs: stat.mtimeMs,
+      stepLabel: lastStep || '-',
+      focus: lastFocus,
+      summary: lastSummary || '(waiting for first formatted event)',
+    };
   } catch {
-    return { lastActivityMs: null, summary: '(unreadable events.jsonl)' };
+    return { lastActivityMs: null, stepLabel: '-', focus: null, summary: '(unreadable events.jsonl)' };
   }
 }
 
@@ -1365,7 +1465,9 @@ function cmdActive(flags, profilesConfig) {
     return;
   }
 
-  const now = Date.now();
+  const nowDate = new Date();
+  const now = nowDate.getTime();
+  const checkedAt = formatLocalTimestamp(nowDate);
   const activeItems = [];
   const dirs = fs
     .readdirSync(runStoreDir, { withFileTypes: true })
@@ -1389,10 +1491,14 @@ function cmdActive(flags, profilesConfig) {
     const childAlive = meta.child_pid ? isPidAlive(meta.child_pid) : false;
     const alive = wrapperAlive || childAlive;
     const elapsedMs = meta.started_at ? now - new Date(meta.started_at).getTime() : 0;
-    const evInfo = readLastFormattedEvent(meta.events_path || path.join(runStoreDir, dirName, 'events.jsonl'), meta.backend);
+    const evInfo = readActiveProgress(
+      meta.events_path || path.join(runStoreDir, dirName, 'events.jsonl'),
+      meta.backend
+    );
     const idleMs = evInfo.lastActivityMs ? now - evInfo.lastActivityMs : elapsedMs;
 
     activeItems.push({
+      checked_at: checkedAt,
       alive,
       status: alive ? 'RUNNING' : 'STALE_DEAD_PID',
       run_id: meta.run_id || dirName,
@@ -1406,6 +1512,8 @@ function cmdActive(flags, profilesConfig) {
       session_id: meta.session_id || null,
       elapsed_sec: Math.max(0, Math.floor(elapsedMs / 1000)),
       idle_sec: Math.max(0, Math.floor(idleMs / 1000)),
+      step: evInfo.stepLabel,
+      focus: evInfo.focus,
       last_event: evInfo.summary,
     });
   }
@@ -1418,16 +1526,17 @@ function cmdActive(flags, profilesConfig) {
   if (activeItems.length === 0) {
     console.log(
       filterSwarm
-        ? `(no active external CLI workers running for swarm_id=${filterSwarm})`
-        : '(no active external CLI workers running)'
+        ? `[${checkedAt}] (no active external CLI workers running for swarm_id=${filterSwarm})`
+        : `[${checkedAt}] (no active external CLI workers running)`
     );
     return;
   }
 
   for (const item of activeItems) {
     const swarmStr = item.swarm_id ? ` swarm=${item.swarm_id}` : '';
+    const focusStr = item.focus ? ` | focus="${item.focus}"` : '';
     console.log(
-      `[${item.status}] ${item.run_id}${swarmStr} | task=${item.task} [${item.backend}:${item.model}] | elapsed=${formatDurationCompact(item.elapsed_sec * 1000)} | last_activity=${formatDurationCompact(item.idle_sec * 1000)}_ago`
+      `[${checkedAt}] [${item.status}] ${item.run_id}${swarmStr} | task=${item.task} [${item.backend}:${item.model}] | elapsed=${formatDurationCompact(item.elapsed_sec * 1000)} | step=${item.step} | last_activity=${formatDurationCompact(item.idle_sec * 1000)}_ago${focusStr}`
     );
     console.log(`    last_event: ${item.last_event}`);
   }

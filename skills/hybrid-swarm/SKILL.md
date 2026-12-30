@@ -112,6 +112,11 @@ Spawn each worker **only when its upstream stage has produced work for it**:
 - Cleanup is strictly scoped to `--swarm-id <SWARM_ID>` and never touches other
   Swarm runs or manual Codex / `agy` conversations.
 
+### Rule 5 — Strict Role Boundary: `coder` Implements, `tester` Writes & Runs Tests
+- **`coder-*` (`implement`, Codex CLI)** owns **production/business code implementation + minimal compile/syntax check only** (plus updating existing broken compile references if a protocol/interface signature changed).
+  - Coordinator MUST **NOT** assign new test-suite authoring, test-matrix implementation, or full regression execution to `coder-*` — do not paste `test_design` test-writing requirements into `coder-*`'s brief.
+- **`tester-*` (`test_regression`, `agy` CLI)** owns **implementing the Neon-authored `test_design` test matrix** (new unit, contract, and edge-case tests), running the full build/test/regression suites, and reporting exact pass/fail evidence back to `@coder-*` (on failure) or `@verifier` (on pass).
+
 ## General Execution Hygiene
 
 1. Write UTF-8 prompts to temp files **outside the Git repo** (e.g.
@@ -139,16 +144,26 @@ Swarm ledger ID: <SWARM_ID>
 2. On each wakeup:
    - Call `swarm(action="status")` and check recent board posts.
    - Run `node "$env:USERPROFILE\.gemini\config\plugins\hybrid-swarm\skills\hybrid-swarm\scripts\swarm-worker.mjs" active --swarm-id <SWARM_ID>`
-     to verify true liveness of any running external Codex/agy process.
-3. Interpreting `active` output:
-   - `[RUNNING]` with fresh `last_activity` (< 5m): external CLI is actively
-     working. If no board post has appeared in >= 5 minutes, post one concise
-     status line on the board (e.g. `[Monitor] coder-1 active (elapsed 5m10s,
-     last_activity 8s ago: <last_event>)`) so progress stays visible, then
-     schedule the next 300s timer.
-   - `[STALE_DEAD_PID]` or missed handoff / crashed worker (`exit_code=124`):
-     immediately `@mention` the responsible worker and `@coordinator`.
-   - If the whole swarm is finished and idle, stop scheduling timers.
+     to read the exact local timestamp, current external CLI stage (`task`),
+     elapsed runtime, step counter (`step`), `last_activity`, `focus`, and
+     `last_event`.
+3. Reporting rules:
+   - **Normal progress (`[RUNNING]` with fresh `last_activity`)**: ALWAYS post
+     one concise, timestamped status line on the Swarm Board **WITHOUT any
+     `@mention`** (so sleeping Neon workers are NOT woken up and cost 0 tokens),
+     using this format:
+     `[Monitor <checked_at>] 阶段=<task> (<backend>) | 已运行 <elapsed> | 进度 <step> | 最近活跃 <last_activity> | 当前动作: <focus / last_event>`
+     Then immediately schedule the next 300s timer.
+   - **Healthy native Antigravity stage** (no external CLI running, but a
+     native member like `coordinator` or `verifier` is `working`): post a
+     1-line timestamped status without `@mention`, then schedule the next 300s
+     timer.
+   - **Problem detected** (`[STALE_DEAD_PID]`, `idle_sec >= 600`, missed handoff
+     where a worker finished without pinging the next stage, or crashed run
+     `exit_code=124`): immediately post an alert WITH `@mention` of the
+     responsible worker and `@coordinator`.
+   - If the whole swarm is finished and idle (verified & merged), stop
+     scheduling timers.
 ```
 
 ### Plan Reviewer Proxy Brief (`agents.neon.model`, `workspace: "inherit"`, `--task plan_review`)
@@ -178,12 +193,19 @@ project files directly; delegate implementation to Codex CLI (`--task implement`
 inside your isolated worktree.
 Swarm ledger ID: <SWARM_ID>
 
-1. Owned scope: <EXACT_FILES_OR_MODULES>
-2. Approved design & acceptance criteria: <PLAN_AND_CRITERIA>
+1. Owned production scope: <PRODUCTION_FILES_ONLY>
+2. Approved design & acceptance criteria: <APPROVED_DESIGN_PLAN>
 3. Constraints: <PROJECT_RULES>
+4. Strict boundary: focus ONLY on production implementation and minimal compile
+   verification (e.g. `go build` / DLL compile / fixing direct compile errors).
+   Do NOT write new test matrices, new unit/contract test suites, or run full
+   regression suites — `@tester-1` owns test authoring and full test execution.
 
 Steps:
-1. Write a self-contained UTF-8 prompt file to `$env:TEMP\hybrid-swarm-<YOUR_NAME>-impl.md`.
+1. Write a self-contained UTF-8 prompt file to `$env:TEMP\hybrid-swarm-<YOUR_NAME>-impl.md`
+   including ONLY the approved design plan, production file scope, and minimal
+   compile check (explicitly telling Codex NOT to write new test suites or run
+   full regression).
 2. Launch via `run_command` (`WaitMsBeforeAsync: 5000`, `NotificationTimeoutSeconds: 240`):
    `node "$env:USERPROFILE\.gemini\config\plugins\hybrid-swarm\skills\hybrid-swarm\scripts\swarm-worker.mjs" run --task implement --swarm-id <SWARM_ID> --tag <YOUR_NAME> --prompt-file "$env:TEMP\hybrid-swarm-<YOUR_NAME>-impl.md"`
    If the 4m heartbeat fires while still running, run `active --swarm-id <SWARM_ID>`,
@@ -201,13 +223,19 @@ Steps:
 
 ```markdown
 You are the Tester & Regression Proxy Worker (`agents.neon.model` thin proxy).
-Delegate test authoring, execution, and regression to Antigravity CLI
+Delegate test authoring (implementing Neon's `test_design` test matrix), full
+test-suite execution, and regression verification to Antigravity CLI
 (`--task test_regression`) via `swarm-worker.mjs`.
 Swarm ledger ID: <SWARM_ID>
 
 1. Target worktree: <CODER_WORKTREE>
-2. Test matrix & regression criteria: <TEST_MATRIX>
-3. Write the test/regression prompt to `$env:TEMP\hybrid-swarm-<YOUR_NAME>-test.md`.
+2. Owned test scope: <TEST_FILES_AND_TEST_MATRIX>
+3. Write the test authoring & regression prompt to `$env:TEMP\hybrid-swarm-<YOUR_NAME>-test.md`
+   instructing `agy` to:
+   - Inspect `git diff` in `<CODER_WORKTREE>`
+   - Implement the unit/contract/edge-case tests specified in `<TEST_MATRIX>`
+   - Run the full build & test/regression suites and record exact command outputs
+   - Do NOT silently patch production bugs yourself; report failures to `@coder-1`
 4. First run (`WaitMsBeforeAsync: 5000`, `NotificationTimeoutSeconds: 240`):
    `node "$env:USERPROFILE\.gemini\config\plugins\hybrid-swarm\skills\hybrid-swarm\scripts\swarm-worker.mjs" run --task test_regression --swarm-id <SWARM_ID> --tag <YOUR_NAME> --cwd "<CODER_WORKTREE>" --prompt-file "$env:TEMP\hybrid-swarm-<YOUR_NAME>-test.md"`
    If the 4m heartbeat fires while still running, check `active --swarm-id <SWARM_ID>`,
