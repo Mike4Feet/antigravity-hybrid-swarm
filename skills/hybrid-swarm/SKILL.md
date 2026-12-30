@@ -117,6 +117,17 @@ Spawn each worker **only when its upstream stage has produced work for it**:
   - Coordinator MUST **NOT** assign new test-suite authoring, test-matrix implementation, or full regression execution to `coder-*` — do not paste `test_design` test-writing requirements into `coder-*`'s brief.
 - **`tester-*` (`test_regression`, `agy` CLI)** owns **implementing the Neon-authored `test_design` test matrix** (new unit, contract, and edge-case tests), running the full build/test/regression suites, and reporting exact pass/fail evidence back to `@coder-*` (on failure) or `@verifier` (on pass).
 
+### Rule 6 — Mandatory User-Facing Phase Reports in Main Chat
+- Coordinator MUST maintain a live step checklist via `update_steps` **AND**
+  output a concise user-facing progress message in the main conversation at
+  **every** stage transition (never end a Coordinator turn silently after
+  advancing a stage!):
+  1. **Phase A started**: summarize design plan & confirm `plan-reviewer` + `monitor` launched.
+  2. **Phase A complete → Dev started**: summarize `plan_review` findings incorporated, confirm `test_design` authored, and report `coder-1` launched.
+  3. **Dev complete → Test/Regression started**: report files changed & compile check from `coder-1`, and confirm `tester-1` launched.
+  4. **Test/Regression result**: report pass/fail summary — if failed, report bounce back to `coder-1` (or Neon `bug_triage`); if passed, confirm `verifier` launched for Code Review.
+  5. **Code Review result**: if `CHANGES_REQUESTED`, summarize defects & confirm `fixer-1` launched; if `VERIFIED`, report merge, final check, and `cleanup --swarm-id <SWARM_ID>` outcome.
+
 ## General Execution Hygiene
 
 1. Write UTF-8 prompts to temp files **outside the Git repo** (e.g.
@@ -143,16 +154,22 @@ Swarm ledger ID: <SWARM_ID>
    — never poll faster than 5 minutes.
 2. On each wakeup:
    - Call `swarm(action="status")` and check recent board posts.
-   - Run `node "$env:USERPROFILE\.gemini\config\plugins\hybrid-swarm\skills\hybrid-swarm\scripts\swarm-worker.mjs" active --swarm-id <SWARM_ID>`
+   - Run `node "$env:USERPROFILE\.gemini\config\plugins\hybrid-swarm\skills\hybrid-swarm\scripts\swarm-worker.mjs" active --swarm-id <SWARM_ID> --tail 5`
      to read the exact local timestamp, current external CLI stage (`task`),
-     elapsed runtime, step counter (`step`), `last_activity`, `focus`, and
-     `last_event`.
+     elapsed runtime, step counter (`step`), `last_activity`, `focus`, and up to
+     the **5 most recent timestamped progress lines** (`recent_events`).
 3. Reporting rules:
    - **Normal progress (`[RUNNING]` with fresh `last_activity`)**: ALWAYS post
-     one concise, timestamped status line on the Swarm Board **WITHOUT any
+     a compact timestamped status block on the Swarm Board **WITHOUT any
      `@mention`** (so sleeping Neon workers are NOT woken up and cost 0 tokens),
-     using this format:
-     `[Monitor <checked_at>] 阶段=<task> (<backend>) | 已运行 <elapsed> | 进度 <step> | 最近活跃 <last_activity> | 当前动作: <focus / last_event>`
+     containing the header plus the **most recent up to 5 timestamped lines**
+     (if fewer than 5 lines exist, output only the actual lines):
+     ```text
+     [Monitor <checked_at>] 阶段=<task> (<backend>) | 已运行 <elapsed> | 进度 <step> | 最近活跃 <last_activity>
+     - <timestamped recent event 1>
+     - <timestamped recent event 2>
+     ... (up to 5 lines; only actual lines if < 5)
+     ```
      Then immediately schedule the next 300s timer.
    - **Healthy native Antigravity stage** (no external CLI running, but a
      native member like `coordinator` or `verifier` is `working`): post a

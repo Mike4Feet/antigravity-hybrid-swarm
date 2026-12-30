@@ -460,12 +460,118 @@ function extractReasoningHeadline(text) {
   return firstLine ? truncate(firstLine, 100) : null;
 }
 
-function readActiveProgress(eventsPath, backend) {
+function formatProgressLineForLog(ev, backend) {
+  if (!ev || typeof ev !== 'object') return null;
+  if (backend === 'agy') {
+    if (ev.event === 'init') {
+      return `[init] session=${ev.conversation_id || '(pending)'} model=${ev.init?.model || '-'}`;
+    }
+    if (ev.event === 'step_update' && ev.step_update) {
+      const su = ev.step_update;
+      const stepTag = su.step_index !== undefined ? `[#${su.step_index}] ` : '';
+      if (su.step_type === 'tool') {
+        const name = su.tool_name || su.tool_info?.name || 'tool';
+        const cmdArg = su.tool_info?.parameters?.CommandLine;
+        const detail = cmdArg ? ` ${summarizeCommandPreview(cmdArg)}` : '';
+        const err = su.tool_info?.error?.message ? ` err=${truncate(su.tool_info.error.message, 80)}` : '';
+        if (su.state === 'ACTIVE') return `${stepTag}[tool:start] ${name}${detail}`;
+        if (su.state === 'DONE') {
+          const dur = su.duration_seconds !== undefined ? ` ${su.duration_seconds.toFixed(1)}s` : '';
+          return `${stepTag}[tool:done${dur}] ${name}${detail}${err}`;
+        }
+      }
+      if (su.step_type === 'agent_response' && su.state === 'DONE' && su.text_delta) {
+        return `${stepTag}[msg] ${truncate(su.text_delta.replace(/\s+/g, ' '), 120)}`;
+      }
+    }
+    if (ev.event === 'result' && ev.result) {
+      return `[result] status=${ev.result.status} turns=${ev.result.num_turns ?? 0}`;
+    }
+    return null;
+  }
+
+  // Codex JSONL
+  if (ev.type === 'thread.started' && ev.thread_id) {
+    return `[init] session=${ev.thread_id}`;
+  }
+  if (ev.type === 'turn.failed') {
+    return `[error] turn failed: ${truncate(ev.error?.message || JSON.stringify(ev.error || ev), 120)}`;
+  }
+  if (ev.type === 'error') {
+    return `[error] ${truncate(ev.message || JSON.stringify(ev), 120)}`;
+  }
+  if (ev.item) {
+    const it = ev.item;
+    const m = it.id ? String(it.id).match(/(\d+)$/) : null;
+    const stepTag = m ? `[#${m[1]}] ` : '';
+    if (ev.type === 'item.completed' && it.type === 'reasoning' && it.text) {
+      const headline = extractReasoningHeadline(it.text);
+      return headline ? `${stepTag}[focus] ${headline}` : null;
+    }
+    if (ev.type === 'item.started' && it.type === 'command_execution' && it.command) {
+      return `${stepTag}[cmd:start] ${summarizeCommandPreview(it.command)}`;
+    }
+    if (ev.type === 'item.completed' && it.type === 'command_execution' && it.command) {
+      const code = it.exit_code !== undefined ? ` exit=${it.exit_code}` : '';
+      return `${stepTag}[cmd:done${code}] ${summarizeCommandPreview(it.command)}`;
+    }
+    if (ev.type === 'item.completed' && it.type === 'file_change') {
+      const changes = Array.isArray(it.changes)
+        ? it.changes.map((c) => `${c.kind || 'edit'}:${c.path}`).join(', ')
+        : it.path || 'files updated';
+      return `${stepTag}[file] ${truncate(changes, 140)}`;
+    }
+    if (ev.type === 'item.started' && it.type === 'mcp_tool_call') {
+      return `${stepTag}[mcp:start] ${it.server || ''}/${it.tool || it.name || ''}`;
+    }
+    if (ev.type === 'item.completed' && it.type === 'mcp_tool_call') {
+      return `${stepTag}[mcp:done] ${it.server || ''}/${it.tool || it.name || ''}`;
+    }
+    if (ev.type === 'item.completed' && it.type === 'agent_message' && it.text) {
+      const phase = it.phase ? `:${it.phase}` : '';
+      return `${stepTag}[msg${phase}] ${truncate(it.text.replace(/\s+/g, ' '), 120)}`;
+    }
+  }
+  if (ev.type === 'turn.completed' && ev.usage) {
+    const u = ev.usage;
+    return `[done] in=${u.input_tokens ?? 0} cached=${u.cached_input_tokens ?? 0} out=${u.output_tokens ?? 0}`;
+  }
+  return null;
+}
+
+function readActiveProgress(eventsPath, progressPath, backend, tailCount = 5) {
+  let recentLines = [];
+  let lastActivityMs = null;
+
+  if (progressPath && fs.existsSync(progressPath)) {
+    try {
+      const pstat = fs.statSync(progressPath);
+      lastActivityMs = pstat.mtimeMs;
+      const raw = stripBom(fs.readFileSync(progressPath, 'utf8'));
+      const all = raw
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      recentLines = all.slice(-tailCount);
+    } catch {
+      recentLines = [];
+    }
+  }
+
   if (!fs.existsSync(eventsPath)) {
-    return { lastActivityMs: null, stepLabel: '-', focus: null, summary: '(no events yet)' };
+    return {
+      lastActivityMs,
+      stepLabel: '-',
+      focus: null,
+      summary: recentLines[recentLines.length - 1] || '(no events yet)',
+      recentLines,
+    };
   }
   try {
     const stat = fs.statSync(eventsPath);
+    if (!lastActivityMs || stat.mtimeMs > lastActivityMs) {
+      lastActivityMs = stat.mtimeMs;
+    }
     const size = stat.size;
     const readSize = Math.min(size, 65536);
     const fd = fs.openSync(eventsPath, 'r');
@@ -481,6 +587,7 @@ function readActiveProgress(eventsPath, backend) {
     let lastStep = null;
     let lastFocus = null;
     let lastSummary = null;
+    const fallbackRecent = [];
 
     for (let i = lines.length - 1; i >= 0; i--) {
       let ev;
@@ -488,6 +595,11 @@ function readActiveProgress(eventsPath, backend) {
         ev = JSON.parse(lines[i]);
       } catch {
         continue;
+      }
+
+      if (recentLines.length === 0 && fallbackRecent.length < tailCount) {
+        const pl = formatProgressLineForLog(ev, backend);
+        if (pl) fallbackRecent.push(pl);
       }
 
       if (backend === 'agy') {
@@ -525,17 +637,36 @@ function readActiveProgress(eventsPath, backend) {
         }
       }
 
-      if (lastStep !== null && lastFocus && lastSummary) break;
+      if (
+        lastStep !== null &&
+        lastFocus &&
+        lastSummary &&
+        (recentLines.length > 0 || fallbackRecent.length >= tailCount)
+      ) {
+        break;
+      }
+    }
+
+    if (recentLines.length === 0 && fallbackRecent.length > 0) {
+      const mtimeTag = formatLocalTimestamp(new Date(stat.mtimeMs));
+      recentLines = fallbackRecent.reverse().map((l) => `[~${mtimeTag}] ${l}`);
     }
 
     return {
-      lastActivityMs: stat.mtimeMs,
+      lastActivityMs,
       stepLabel: lastStep || '-',
       focus: lastFocus,
-      summary: lastSummary || '(waiting for first formatted event)',
+      summary: lastSummary || recentLines[recentLines.length - 1] || '(waiting for first formatted event)',
+      recentLines,
     };
   } catch {
-    return { lastActivityMs: null, stepLabel: '-', focus: null, summary: '(unreadable events.jsonl)' };
+    return {
+      lastActivityMs,
+      stepLabel: '-',
+      focus: null,
+      summary: recentLines[recentLines.length - 1] || '(unreadable events.jsonl)',
+      recentLines,
+    };
   }
 }
 
@@ -726,12 +857,14 @@ async function runWithWatchdog({
   stdinPayload,
   idleTimeoutSec,
   eventsPath,
+  progressPath,
   stderrPath,
   onJsonLine,
   onSpawn,
   rawTag,
 }) {
   const eventsStream = fs.createWriteStream(eventsPath, { encoding: 'utf8' });
+  const progressStream = progressPath ? fs.createWriteStream(progressPath, { encoding: 'utf8' }) : null;
   const stderrStream = fs.createWriteStream(stderrPath, { encoding: 'utf8' });
 
   const child = spawn(binary, args, {
@@ -775,6 +908,12 @@ async function runWithWatchdog({
     if (!line.trim()) return;
     try {
       const ev = JSON.parse(line);
+      if (progressStream) {
+        const pl = formatProgressLineForLog(ev, rawTag);
+        if (pl) {
+          progressStream.write(`[${formatLocalTimestamp()}] ${pl}\n`);
+        }
+      }
       onJsonLine(ev);
     } catch {
       console.log(`[${rawTag}][raw] ${truncate(line, 200)}`);
@@ -797,6 +936,7 @@ async function runWithWatchdog({
 
   if (watchdog) clearInterval(watchdog);
   await new Promise((r) => eventsStream.end(r));
+  if (progressStream) await new Promise((r) => progressStream.end(r));
   await new Promise((r) => stderrStream.end(r));
 
   return { exitCode, idleTimedOut, stderrTail };
@@ -818,6 +958,7 @@ async function executeCodexBackend({
   runId,
   runDir,
   eventsPath,
+  progressPath,
   stderrPath,
   lastMessagePath,
   idleTimeoutSec,
@@ -905,6 +1046,7 @@ async function executeCodexBackend({
     session_id: capturedSessionId || null,
     started_at: startedAtIso,
     events_path: eventsPath,
+    progress_path: progressPath,
   };
   writeRunningMarker(runDir, runningMeta);
 
@@ -916,6 +1058,7 @@ async function executeCodexBackend({
     stdinPayload: promptText,
     idleTimeoutSec,
     eventsPath,
+    progressPath,
     stderrPath,
     rawTag: 'codex',
     onSpawn: (pid) => {
@@ -1011,6 +1154,7 @@ async function executeAgyBackend({
   runId,
   runDir,
   eventsPath,
+  progressPath,
   stderrPath,
   lastMessagePath,
   idleTimeoutSec,
@@ -1121,6 +1265,7 @@ async function executeAgyBackend({
     session_id: capturedSessionId || null,
     started_at: startedAtIso,
     events_path: eventsPath,
+    progress_path: progressPath,
   };
   writeRunningMarker(runDir, runningMeta);
 
@@ -1132,6 +1277,7 @@ async function executeAgyBackend({
     stdinPayload,
     idleTimeoutSec,
     eventsPath,
+    progressPath,
     stderrPath,
     rawTag: 'agy',
     onSpawn: (pid) => {
@@ -1259,6 +1405,7 @@ async function executeWorker({ mode, flags, profilesConfig }) {
 
   const promptFilePath = path.join(runDir, 'prompt.txt');
   const eventsPath = path.join(runDir, 'events.jsonl');
+  const progressPath = path.join(runDir, 'progress.log');
   const stderrPath = path.join(runDir, 'stderr.log');
   const lastMessagePath = path.join(runDir, 'last_message.txt');
   const resultPath = path.join(runDir, 'result.json');
@@ -1282,6 +1429,7 @@ async function executeWorker({ mode, flags, profilesConfig }) {
     runId,
     runDir,
     eventsPath,
+    progressPath,
     stderrPath,
     lastMessagePath,
     idleTimeoutSec,
@@ -1347,6 +1495,7 @@ async function executeWorker({ mode, flags, profilesConfig }) {
       run_dir: runDir,
       prompt: promptFilePath,
       events: eventsPath,
+      progress: progressPath,
       stderr: stderrPath,
       last_message: lastMessagePath,
       result: resultPath,
@@ -1459,9 +1608,10 @@ function cmdTasks(profilesPath, profilesConfig) {
 function cmdActive(flags, profilesConfig) {
   const runStoreDir = expandHome(profilesConfig.runStoreDir || '~/.gemini/hybrid-swarm/runs');
   const filterSwarm = flags['swarm-id'] ? validateSwarmId(flags['swarm-id']) : null;
+  const tailCount = flags.tail !== undefined ? Math.max(1, Math.min(50, Number(flags.tail) || 5)) : 5;
 
   if (!fs.existsSync(runStoreDir)) {
-    console.log('(no active external CLI workers running)');
+    console.log(`[${formatLocalTimestamp()}] (no active external CLI workers running)`);
     return;
   }
 
@@ -1493,7 +1643,9 @@ function cmdActive(flags, profilesConfig) {
     const elapsedMs = meta.started_at ? now - new Date(meta.started_at).getTime() : 0;
     const evInfo = readActiveProgress(
       meta.events_path || path.join(runStoreDir, dirName, 'events.jsonl'),
-      meta.backend
+      meta.progress_path || path.join(runStoreDir, dirName, 'progress.log'),
+      meta.backend,
+      tailCount
     );
     const idleMs = evInfo.lastActivityMs ? now - evInfo.lastActivityMs : elapsedMs;
 
@@ -1515,6 +1667,7 @@ function cmdActive(flags, profilesConfig) {
       step: evInfo.stepLabel,
       focus: evInfo.focus,
       last_event: evInfo.summary,
+      recent_events: evInfo.recentLines,
     });
   }
 
@@ -1538,7 +1691,14 @@ function cmdActive(flags, profilesConfig) {
     console.log(
       `[${checkedAt}] [${item.status}] ${item.run_id}${swarmStr} | task=${item.task} [${item.backend}:${item.model}] | elapsed=${formatDurationCompact(item.elapsed_sec * 1000)} | step=${item.step} | last_activity=${formatDurationCompact(item.idle_sec * 1000)}_ago${focusStr}`
     );
-    console.log(`    last_event: ${item.last_event}`);
+    if (item.recent_events && item.recent_events.length > 0) {
+      console.log(`    recent_events (${item.recent_events.length}):`);
+      for (const rl of item.recent_events) {
+        console.log(`      ${rl}`);
+      }
+    } else {
+      console.log(`    last_event: ${item.last_event}`);
+    }
   }
 }
 
@@ -1857,7 +2017,7 @@ function printHelp() {
   console.log(`Usage:
   node swarm-worker.mjs run --task <task> [--swarm-id <id>] [options]
   node swarm-worker.mjs resume --run <run_id> | --session <session_id> [options]
-  node swarm-worker.mjs active [--swarm-id <id>] [--json-result]
+  node swarm-worker.mjs active [--swarm-id <id>] [--tail 5] [--json-result]
   node swarm-worker.mjs cleanup --swarm-id <id> | --run <run_id> [--dry-run] [--purge-runs]
   node swarm-worker.mjs ledgers [--swarm-id <id>]
   node swarm-worker.mjs profiles
