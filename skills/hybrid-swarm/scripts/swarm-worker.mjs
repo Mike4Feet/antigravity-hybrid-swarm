@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * swarm-worker.mjs (v0.2.1)
+ * swarm-worker.mjs (v0.2.2)
  *
  * Zero-dependency dual-backend runner with two-layer (`agents` + `tasks`) routing
  * bridging Antigravity Swarm to:
@@ -44,6 +44,7 @@ const BOOLEAN_FLAGS = new Set([
   'json-result',
   'dry-run',
   'purge-runs',
+  'public-only',
   'help',
 ]);
 
@@ -1572,6 +1573,110 @@ function cmdProfiles(profilesPath, profilesConfig) {
   }
 }
 
+function formatAgentCliDisplay(backend) {
+  if (backend === 'antigravity') return 'Antigravity (Native)';
+  if (backend === 'codex') return 'Codex CLI';
+  if (backend === 'agy') return 'Antigravity CLI (`agy`)';
+  return backend || 'Unknown';
+}
+
+function escapeMdCell(str) {
+  return String(str ?? '')
+    .replace(/\|/g, '\\|')
+    .replace(/\r?\n+/g, ' ')
+    .trim();
+}
+
+function renderRoutingTableMarkdown(profilesConfig) {
+  const rows = [
+    '| Phase | Task (`--task`) | Profile | Agent (CLI) | LLM (Model) | Sandbox / Cadence | Responsibility |',
+    '| :--- | :--- | :--- | :--- | :--- | :--- | :--- |',
+  ];
+
+  const phaseTitles = {
+    design: 'Design',
+    dev: 'Dev',
+    verify: 'Verify',
+    review: 'Review',
+    ops: 'Ops',
+  };
+
+  for (const [taskName, tcfg] of Object.entries(profilesConfig.tasks || {})) {
+    const acfg = profilesConfig.agents?.[tcfg.agent] || {};
+    const merged = mergeAgentAndTask(acfg, tcfg);
+    const phase = phaseTitles[tcfg.phase] || tcfg.phase || 'Other';
+    const agentCli = formatAgentCliDisplay(merged.backend);
+    const model = merged.model || '?';
+    const effort = merged.effort ? ` (\`${merged.effort}\`)` : '';
+    const llmDisplay = `\`${model}\`${effort}`;
+
+    let modeDisplay = 'Native';
+    if (merged.backend === 'antigravity') {
+      modeDisplay = tcfg.intervalSec ? `Every \`${tcfg.intervalSec}s\`` : 'Native';
+    } else if (merged.backend === 'codex') {
+      const sb = merged.sandbox || 'workspace-write';
+      modeDisplay = `\`${sb}\``;
+    } else if (merged.backend === 'agy') {
+      modeDisplay = 'Headless (`stream-json`)';
+    }
+
+    rows.push(
+      `| **${escapeMdCell(phase)}** | \`${escapeMdCell(taskName)}\` | \`${escapeMdCell(tcfg.agent)}\` | ${agentCli} | ${llmDisplay} | ${modeDisplay} | ${escapeMdCell(tcfg.description || '')} |`
+    );
+  }
+
+  return rows.join('\n');
+}
+
+function cmdSyncSkill(flags) {
+  const skillPath = path.join(SKILL_ROOT, 'SKILL.md');
+  const localRoutingPath = path.join(SKILL_ROOT, 'ROUTING.local.md');
+  const exampleProfilesPath = path.join(SKILL_ROOT, 'profiles.example.json');
+  const liveProfilesPath = path.resolve(flags.profiles || DEFAULT_PROFILES_PATH);
+
+  // 1. Update local git-ignored ROUTING.local.md from private profiles.json (unless --public-only)
+  if (!flags['public-only']) {
+    if (!fs.existsSync(liveProfilesPath)) {
+      throw new Error(`Live profiles file not found: ${liveProfilesPath}. Run with --public-only or create profiles.json first.`);
+    }
+    const { config: liveCfg } = loadProfiles(liveProfilesPath);
+    const liveTable = renderRoutingTableMarkdown(liveCfg);
+    const localDoc = [
+      '# Local Hybrid Swarm Routing Table (Auto-Generated)',
+      '',
+      '> Auto-generated from your local `profiles.json` by `node swarm-worker.mjs sync-skill`.',
+      '> This file is git-ignored and intentionally contains **no API keys or endpoints**.',
+      '',
+      liveTable,
+      '',
+    ].join('\n');
+    fs.writeFileSync(localRoutingPath, localDoc, 'utf8');
+    console.log(`[sync-skill] Updated local routing table: ${localRoutingPath}`);
+  }
+
+  // 2. Refresh public example table inside SKILL.md from profiles.example.json
+  if (fs.existsSync(exampleProfilesPath) && fs.existsSync(skillPath)) {
+    const { config: exCfg } = loadProfiles(exampleProfilesPath);
+    const exTable = renderRoutingTableMarkdown(exCfg);
+    const beginMarker = '<!-- BEGIN:ROUTING_TABLE -->';
+    const endMarker = '<!-- END:ROUTING_TABLE -->';
+    const skillRaw = stripBom(fs.readFileSync(skillPath, 'utf8'));
+    const bIdx = skillRaw.indexOf(beginMarker);
+    const eIdx = skillRaw.indexOf(endMarker);
+    if (bIdx === -1 || eIdx === -1 || eIdx < bIdx) {
+      throw new Error(`SKILL.md is missing ${beginMarker} ... ${endMarker} markers.`);
+    }
+    const updatedSkill =
+      skillRaw.slice(0, bIdx + beginMarker.length) +
+      '\n' +
+      exTable +
+      '\n' +
+      skillRaw.slice(eIdx);
+    fs.writeFileSync(skillPath, updatedSkill, 'utf8');
+    console.log(`[sync-skill] Updated public routing table in: ${skillPath}`);
+  }
+}
+
 function cmdTasks(profilesPath, profilesConfig) {
   console.log(`Profiles file: ${profilesPath}`);
   console.log('');
@@ -1585,13 +1690,15 @@ function cmdTasks(profilesPath, profilesConfig) {
     console.log(`[phase: ${phase}]`);
     for (const [taskName, tcfg] of items) {
       const acfg = profilesConfig.agents?.[tcfg.agent];
-      const backend = acfg?.backend || 'MISSING_AGENT';
-      const model = tcfg.model || acfg?.model || '?';
+      const merged = mergeAgentAndTask(acfg || {}, tcfg);
+      const agentCli = formatAgentCliDisplay(merged.backend);
+      const llm = merged.model || '?';
+      const effort = merged.effort ? ` effort=${merged.effort}` : '';
       const extra = [];
-      if (tcfg.sandbox) extra.push(`sandbox=${tcfg.sandbox}`);
+      if (merged.backend === 'codex' && merged.sandbox) extra.push(`sandbox=${merged.sandbox}`);
       if (tcfg.intervalSec) extra.push(`interval=${tcfg.intervalSec}s`);
       const extraStr = extra.length ? ` (${extra.join(', ')})` : '';
-      console.log(`  - ${taskName.padEnd(18)} -> ${tcfg.agent.padEnd(10)} [${backend.padEnd(11)}] ${model}${extraStr}`);
+      console.log(`  - ${taskName.padEnd(18)} | profile=${tcfg.agent.padEnd(10)} | agent=${agentCli.padEnd(23)} | llm=${llm}${effort}${extraStr}`);
       if (tcfg.description) console.log(`      ${tcfg.description}`);
     }
   }
@@ -2022,6 +2129,7 @@ function printHelp() {
   node swarm-worker.mjs ledgers [--swarm-id <id>]
   node swarm-worker.mjs profiles
   node swarm-worker.mjs tasks
+  node swarm-worker.mjs sync-skill [--public-only]
   node swarm-worker.mjs doctor
   node swarm-worker.mjs status --run <run_id>
   node swarm-worker.mjs list [--limit 10]
@@ -2066,6 +2174,11 @@ async function main() {
   const cmd = positional[0];
   if (!cmd || cmd === 'help' || flags.help) {
     printHelp();
+    return;
+  }
+
+  if (cmd === 'sync-skill') {
+    cmdSyncSkill(flags);
     return;
   }
 

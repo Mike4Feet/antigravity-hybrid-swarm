@@ -1,5 +1,6 @@
-# Local private configuration (contains personal API keys, endpoints, and private model slugs)
+# Local private configuration & generated local routing table
 skills/*/profiles.json
+skills/*/ROUTING.local.md
 
 # OS / Editor clutter
 .DS_Store
