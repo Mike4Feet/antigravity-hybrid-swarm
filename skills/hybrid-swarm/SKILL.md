@@ -1,14 +1,15 @@
 ---
 name: hybrid-swarm
 description: >-
-  Table-driven, dual-backend hybrid Swarm orchestrator bridging Antigravity
-  Swarm with external Codex CLI and Antigravity CLI (`agy`) workers. All model
-  assignments, CLI runtimes, custom sub-agents, and task routing live solely in
-  `profiles.json` (loaded live via `node swarm-worker.mjs tasks`), so changing
-  models or reassigning tasks requires zero edits to this skill.
+  Table-driven, tri-backend hybrid Swarm orchestrator bridging Antigravity
+  Swarm with external Codex CLI, Claude Code CLI (`claude`), and Antigravity
+  CLI (`agy`) workers. All model assignments, CLI runtimes, custom sub-agents,
+  and task routing live solely in `profiles.json` (loaded live via
+  `node swarm-worker.mjs tasks`), so changing models or reassigning tasks
+  requires zero edits to this skill.
 ---
 
-# Hybrid Swarm Orchestrator (v0.2.3 — Live Single-Source-of-Truth Routing)
+# Hybrid Swarm Orchestrator (v0.3.0 — Live Single-Source-of-Truth Routing)
 
 Use this skill to execute a full-lifecycle multi-agent pipeline inside
 Antigravity Swarm. **Never hardcode models, profile names, or fixed
@@ -50,9 +51,9 @@ Every stage executes strictly according to its row in `node $runner tasks`:
    - **`Antigravity (Native)`**: Executed natively by Coordinator, Verifier, or
      Monitor using the row's `LLM (Model)`. **Never** invoke `swarm-worker.mjs`
      for a native task.
-   - **External CLI (`Codex CLI` or `Antigravity CLI (agy)`)**: Spawn (or reuse)
-     a thin Antigravity Swarm Proxy Worker (using the Coordinator's native
-     model) that delegates to:
+   - **External CLI (`Codex CLI`, `Claude Code CLI`, or `Antigravity CLI (agy)`)**:
+     Spawn (or reuse) a thin Antigravity Swarm Proxy Worker (using the
+     Coordinator's native model) that delegates to:
      `node $runner run --task <TASK> --swarm-id <SWARM_ID> ...`
    - Any custom profile added under `agents` in `profiles.json` (standalone or
      inheriting via `"extends": "<parent>"`) works automatically when
@@ -142,6 +143,12 @@ Every stage executes strictly according to its row in `node $runner tasks`:
   an ephemeral `--settings` + child-process `env`, never edits global
   `~/.gemini/antigravity-cli/settings.json`, and never falls back to desktop
   App OAuth.
+- `claude` process isolation is automatic: `swarm-worker.mjs` supports native
+  Claude Code login (`claude auth` when `apiKey`/`authToken` are empty),
+  Anthropic API keys, and third-party Anthropic-compatible gateways (`apiKey` /
+  `authToken` / `baseUrl`), enforces read-only mode (`--permission-mode plan` +
+  disallowed edit tools) when `sandbox: "read-only"`, and removes only the
+  tracked `<session_id>.jsonl` files under `~/.claude/projects/` on `cleanup`.
 
 ## 3 Generic Swarm Brief Templates (Model-Agnostic)
 

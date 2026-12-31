@@ -4,18 +4,17 @@
   "defaultIdleTimeoutSec": 600,
   "binaries": {
     "codex": "codex",
-    "agy": "agy"
+    "agy": "agy",
+    "claude": "claude"
   },
   "agents": {
     "neon": {
       "backend": "antigravity",
-      "model": "Gemini Neon (High)",
-      "description": "Coordinator, design/plan author, bug triage, test designer, independent Code Reviewer, and thin Swarm proxy host"
+      "model": "Gemini Neon (High)"
     },
     "helium": {
       "backend": "antigravity",
-      "model": "Gemini Helium (Medium)",
-      "description": "Low-cost periodic Swarm health monitor"
+      "model": "Gemini Helium (Medium)"
     },
     "astra": {
       "backend": "codex",
@@ -26,8 +25,7 @@
       "trust": true,
       "skipGitRepoCheck": true,
       "subagents": false,
-      "idleTimeoutSec": 600,
-      "description": "Primary Codex CLI worker: read-only plan review and primary feature development"
+      "idleTimeoutSec": 600
     },
     "sol": {
       "backend": "codex",
@@ -38,8 +36,7 @@
       "trust": true,
       "skipGitRepoCheck": true,
       "subagents": false,
-      "idleTimeoutSec": 600,
-      "description": "Secondary Codex CLI worker: test-failure fixes and targeted Code Review defect fixes"
+      "idleTimeoutSec": 600
     },
     "agy_tester": {
       "backend": "agy",
@@ -49,13 +46,20 @@
       "effort": "high",
       "apiKey": "",
       "baseUrl": "",
-      "apiKeyEnvs": ["SWARM_AGY_API_KEY", "GEMINI_API_KEY"],
-      "baseUrlEnvs": ["SWARM_AGY_BASE_URL", "GOOGLE_GEMINI_BASE_URL"],
       "toolPermission": "always-proceed",
       "allowNonWorkspaceAccess": true,
       "dangerouslySkipPermissions": true,
-      "idleTimeoutSec": 600,
-      "description": "Antigravity CLI worker using a Gemini API key or custom Gemini-compatible endpoint for testing & regression"
+      "idleTimeoutSec": 600
+    },
+    "claude_sonnet": {
+      "backend": "claude",
+      "model": "sonnet",
+      "effort": "high",
+      "sandbox": "workspace-write",
+      "apiKey": "",
+      "baseUrl": "",
+      "dangerouslySkipPermissions": true,
+      "idleTimeoutSec": 600
     }
   },
   "tasks": {
@@ -100,7 +104,7 @@
       "agent": "sol",
       "phase": "dev",
       "sandbox": "workspace-write",
-      "description": "Fix failing tests (seamlessly resumes the implement or prior fixer Codex session)"
+      "description": "Fix failing tests (seamlessly resumes prior same-CLI session)"
     },
     "code_review": {
       "agent": "neon",
@@ -111,7 +115,7 @@
       "agent": "sol",
       "phase": "review",
       "sandbox": "workspace-write",
-      "description": "Targeted fixes for Code Review findings (resumes prior fixer or implement Codex session)"
+      "description": "Targeted fixes for Code Review findings (resumes prior same-CLI session)"
     },
     "monitor": {
       "agent": "helium",

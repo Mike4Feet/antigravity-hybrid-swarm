@@ -1,20 +1,24 @@
 #!/usr/bin/env node
 /**
- * swarm-worker.mjs (v0.2.3)
+ * swarm-worker.mjs (v0.3.0)
  *
- * Zero-dependency dual-backend runner with two-layer (`agents` + `tasks`) routing
+ * Zero-dependency tri-backend runner with two-layer (`agents` + `tasks`) routing
  * bridging Antigravity Swarm to:
- *   1. OpenAI Codex CLI (`backend: "codex"` -> `codex exec` / `codex exec resume`)
- *   2. Antigravity CLI  (`backend: "agy"`   -> `agy --input-format stream-json --output-format stream-json --settings <tmp>`)
+ *   1. OpenAI Codex CLI  (`backend: "codex"`  -> `codex exec` / `codex exec resume`)
+ *   2. Antigravity CLI   (`backend: "agy"`    -> `agy --input-format stream-json --output-format stream-json --settings <tmp>`)
+ *   3. Claude Code CLI   (`backend: "claude"` -> `claude -p --output-format stream-json --verbose [--resume <id>]`)
  *
  * Key guarantees:
- * - Supports direct `apiKey` and `baseUrl` in `profiles.json` (instant apply,
- *   no App restart) while keeping env vars (`SWARM_AGY_API_KEY`, etc.) and CLI
- *   flags higher priority: CLI flag > env var > profiles.json.
- * - API keys are passed strictly via child process memory (`env`) and masked in
- *   every log, `profiles`, `doctor`, and `result.json` output.
+ * - Supports direct `apiKey` / `authToken` / `baseUrl` in `profiles.json`
+ *   (instant apply, no App restart) while keeping dedicated env vars
+ *   (`SWARM_AGY_*`, `SWARM_CLAUDE_*`) and CLI flags higher priority:
+ *   CLI flag > SWARM_* env > profiles.json > generic fallback env.
+ * - Credentials are passed strictly via child process memory (`env`) and masked
+ *   in every log, `profiles`, `doctor`, and `result.json` output.
  * - Never touches global `~/.gemini/antigravity-cli/settings.json` or desktop
  *   App OAuth sessions; fails fast if an `agy` API key is missing.
+ * - Supports Claude Code native subscription login (`claude auth`), Anthropic
+ *   API keys, and third-party Anthropic-compatible proxies.
  * - Stdin prompt delivery with immediate EOF close + UTF-8 BOM stripping.
  * - Built-in 0-token Idle Watchdog (`--idle-timeout <sec>`), killing hung
  *   child process trees cleanly with exit code 124.
@@ -41,6 +45,7 @@ const BOOLEAN_FLAGS = new Set([
   'dangerously-bypass',
   'subagents',
   'no-subagents',
+  'bare',
   'json-result',
   'dry-run',
   'purge-runs',
@@ -49,6 +54,13 @@ const BOOLEAN_FLAGS = new Set([
 
 const SWARM_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const DEFAULT_AGY_API_KEY_ENVS = ['SWARM_AGY_API_KEY', 'GEMINI_API_KEY'];
+const DEFAULT_AGY_BASE_URL_ENVS = ['SWARM_AGY_BASE_URL', 'GOOGLE_GEMINI_BASE_URL'];
+const DEFAULT_CLAUDE_API_KEY_ENVS = ['SWARM_CLAUDE_API_KEY', 'ANTHROPIC_API_KEY'];
+const DEFAULT_CLAUDE_AUTH_TOKEN_ENVS = ['SWARM_CLAUDE_AUTH_TOKEN', 'ANTHROPIC_AUTH_TOKEN'];
+const DEFAULT_CLAUDE_BASE_URL_ENVS = ['SWARM_CLAUDE_BASE_URL', 'ANTHROPIC_BASE_URL'];
+const CLAUDE_READONLY_DISALLOWED_TOOLS = ['Edit', 'Write', 'MultiEdit', 'NotebookEdit'];
 
 const TASK_OVERRIDABLE_KEYS = [
   'model',
@@ -61,13 +73,22 @@ const TASK_OVERRIDABLE_KEYS = [
   'disableMcp',
   'dangerouslyBypass',
   'dangerouslySkipPermissions',
+  'permissionMode',
+  'allowedTools',
+  'disallowedTools',
+  'fallbackModel',
+  'maxBudgetUsd',
+  'appendSystemPrompt',
+  'bare',
+  'requireApiKey',
+  'allowAccountSwitch',
   'toolPermission',
   'allowNonWorkspaceAccess',
   'idleTimeoutSec',
   'apiKey',
+  'authToken',
+  'authType',
   'baseUrl',
-  'apiKeyEnvs',
-  'baseUrlEnvs',
   'customModelName',
   'registerCustomModel',
   'toolFormatterType',
@@ -208,7 +229,8 @@ function resolveAgyApiKey(flags, cfg) {
     }
     return null;
   }
-  const envNames = cfg.apiKeyEnvs || ['SWARM_AGY_API_KEY', 'GEMINI_API_KEY'];
+  const envNames =
+    Array.isArray(cfg.apiKeyEnvs) && cfg.apiKeyEnvs.length > 0 ? cfg.apiKeyEnvs : DEFAULT_AGY_API_KEY_ENVS;
   // Dedicated SWARM_* env vars override profiles.json; generic GEMINI_API_KEY is a fallback only if profiles.json is blank.
   const dedicatedEnvs = envNames.filter((n) => n.startsWith('SWARM_'));
   const fallbackEnvs = envNames.filter((n) => !n.startsWith('SWARM_'));
@@ -240,7 +262,8 @@ function resolveAgyBaseUrl(flags, cfg) {
       source = `env:${flags['base-url-env']}`;
     }
   } else {
-    const envNames = cfg.baseUrlEnvs || ['SWARM_AGY_BASE_URL', 'GOOGLE_GEMINI_BASE_URL'];
+    const envNames =
+      Array.isArray(cfg.baseUrlEnvs) && cfg.baseUrlEnvs.length > 0 ? cfg.baseUrlEnvs : DEFAULT_AGY_BASE_URL_ENVS;
     const dedicatedEnvs = envNames.filter((n) => n.startsWith('SWARM_'));
     const fallbackEnvs = envNames.filter((n) => !n.startsWith('SWARM_'));
 
@@ -267,6 +290,101 @@ function resolveAgyBaseUrl(flags, cfg) {
     strippedV1Beta = true;
   }
   return { value: normalized, source, strippedV1Beta };
+}
+
+function resolveClaudeAuth(flags, cfg) {
+  const bearerMode = String(cfg.authType || '').toLowerCase() === 'bearer';
+  if (flags['api-key-env']) {
+    const val = process.env[flags['api-key-env']];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return {
+        envVar: bearerMode ? 'ANTHROPIC_AUTH_TOKEN' : 'ANTHROPIC_API_KEY',
+        value: val.trim(),
+        source: `env:${flags['api-key-env']}`,
+      };
+    }
+    return null;
+  }
+
+  const fromSwarmToken = resolveEnvFirst(DEFAULT_CLAUDE_AUTH_TOKEN_ENVS.filter((n) => n.startsWith('SWARM_')));
+  if (fromSwarmToken) {
+    return { envVar: 'ANTHROPIC_AUTH_TOKEN', value: fromSwarmToken.value, source: `env:${fromSwarmToken.name}` };
+  }
+  const fromSwarmKey = resolveEnvFirst(DEFAULT_CLAUDE_API_KEY_ENVS.filter((n) => n.startsWith('SWARM_')));
+  if (fromSwarmKey) {
+    return {
+      envVar: bearerMode ? 'ANTHROPIC_AUTH_TOKEN' : 'ANTHROPIC_API_KEY',
+      value: fromSwarmKey.value,
+      source: `env:${fromSwarmKey.name}`,
+    };
+  }
+
+  if (typeof cfg.authToken === 'string' && cfg.authToken.trim().length > 0) {
+    return { envVar: 'ANTHROPIC_AUTH_TOKEN', value: cfg.authToken.trim(), source: 'profiles.json:authToken' };
+  }
+  if (typeof cfg.apiKey === 'string' && cfg.apiKey.trim().length > 0) {
+    return {
+      envVar: bearerMode ? 'ANTHROPIC_AUTH_TOKEN' : 'ANTHROPIC_API_KEY',
+      value: cfg.apiKey.trim(),
+      source: 'profiles.json',
+    };
+  }
+
+  const fromFallbackToken = resolveEnvFirst(DEFAULT_CLAUDE_AUTH_TOKEN_ENVS.filter((n) => !n.startsWith('SWARM_')));
+  if (fromFallbackToken) {
+    return { envVar: 'ANTHROPIC_AUTH_TOKEN', value: fromFallbackToken.value, source: `env:${fromFallbackToken.name}` };
+  }
+  const fromFallbackKey = resolveEnvFirst(DEFAULT_CLAUDE_API_KEY_ENVS.filter((n) => !n.startsWith('SWARM_')));
+  if (fromFallbackKey) {
+    return { envVar: 'ANTHROPIC_API_KEY', value: fromFallbackKey.value, source: `env:${fromFallbackKey.name}` };
+  }
+  return null;
+}
+
+function resolveClaudeBaseUrl(flags, cfg) {
+  let raw = '';
+  let source = 'default';
+  if (typeof flags['base-url'] === 'string' && flags['base-url'].trim().length > 0) {
+    raw = flags['base-url'].trim();
+    source = 'cli:--base-url';
+  } else if (flags['base-url-env']) {
+    const v = process.env[flags['base-url-env']];
+    if (typeof v === 'string' && v.trim().length > 0) {
+      raw = v.trim();
+      source = `env:${flags['base-url-env']}`;
+    }
+  } else {
+    const fromDedicated = resolveEnvFirst(DEFAULT_CLAUDE_BASE_URL_ENVS.filter((n) => n.startsWith('SWARM_')));
+    if (fromDedicated) {
+      raw = fromDedicated.value;
+      source = `env:${fromDedicated.name}`;
+    } else if (typeof cfg.baseUrl === 'string' && cfg.baseUrl.trim().length > 0) {
+      raw = cfg.baseUrl.trim();
+      source = 'profiles.json';
+    } else {
+      const fromFallback = resolveEnvFirst(DEFAULT_CLAUDE_BASE_URL_ENVS.filter((n) => !n.startsWith('SWARM_')));
+      if (fromFallback) {
+        raw = fromFallback.value;
+        source = `env:${fromFallback.name}`;
+      }
+    }
+  }
+
+  return { value: raw.replace(/\/+$/, ''), source };
+}
+
+function normalizeToolList(val) {
+  if (!val) return [];
+  if (Array.isArray(val)) {
+    return val.map((v) => String(v).trim()).filter(Boolean);
+  }
+  if (typeof val === 'string') {
+    return val
+      .split(',')
+      .map((v) => v.trim())
+      .filter(Boolean);
+  }
+  return [];
 }
 
 function resolveAgentConfig(profilesConfig, agentName, trail = []) {
@@ -477,11 +595,35 @@ function extractReasoningHeadline(text) {
   return firstLine ? truncate(firstLine, 100) : null;
 }
 
-function formatProgressLineForLog(ev, backend) {
-  if (!ev || typeof ev !== 'object') return null;
+function formatClaudeToolDetail(name, input) {
+  if (!input || typeof input !== 'object') return '';
+  if (typeof input.command === 'string' && input.command.trim()) {
+    return summarizeCommandPreview(input.command);
+  }
+  const pathVal = input.file_path || input.notebook_path || input.path;
+  if (typeof pathVal === 'string' && pathVal.trim()) {
+    return truncate(pathVal.trim(), 110);
+  }
+  if (typeof input.pattern === 'string' && input.pattern.trim()) {
+    return truncate(input.pattern.trim(), 100);
+  }
+  if (typeof input.url === 'string' && input.url.trim()) {
+    return truncate(input.url.trim(), 100);
+  }
+  if (typeof input.query === 'string' && input.query.trim()) {
+    return truncate(input.query.trim(), 100);
+  }
+  if (typeof input.description === 'string' && input.description.trim()) {
+    return truncate(input.description.trim(), 100);
+  }
+  return '';
+}
+
+function formatProgressLinesForLog(ev, backend) {
+  if (!ev || typeof ev !== 'object') return [];
   if (backend === 'agy') {
     if (ev.event === 'init') {
-      return `[init] session=${ev.conversation_id || '(pending)'} model=${ev.init?.model || '-'}`;
+      return [`[init] session=${ev.conversation_id || '(pending)'} model=${ev.init?.model || '-'}`];
     }
     if (ev.event === 'step_update' && ev.step_update) {
       const su = ev.step_update;
@@ -491,31 +633,83 @@ function formatProgressLineForLog(ev, backend) {
         const cmdArg = su.tool_info?.parameters?.CommandLine;
         const detail = cmdArg ? ` ${summarizeCommandPreview(cmdArg)}` : '';
         const err = su.tool_info?.error?.message ? ` err=${truncate(su.tool_info.error.message, 80)}` : '';
-        if (su.state === 'ACTIVE') return `${stepTag}[tool:start] ${name}${detail}`;
+        if (su.state === 'ACTIVE') return [`${stepTag}[tool:start] ${name}${detail}`];
         if (su.state === 'DONE') {
           const dur = su.duration_seconds !== undefined ? ` ${su.duration_seconds.toFixed(1)}s` : '';
-          return `${stepTag}[tool:done${dur}] ${name}${detail}${err}`;
+          return [`${stepTag}[tool:done${dur}] ${name}${detail}${err}`];
         }
       }
       if (su.step_type === 'agent_response' && su.state === 'DONE' && su.text_delta) {
-        return `${stepTag}[msg] ${truncate(su.text_delta.replace(/\s+/g, ' '), 120)}`;
+        return [`${stepTag}[msg] ${truncate(su.text_delta.replace(/\s+/g, ' '), 120)}`];
       }
     }
     if (ev.event === 'result' && ev.result) {
-      return `[result] status=${ev.result.status} turns=${ev.result.num_turns ?? 0}`;
+      return [`[result] status=${ev.result.status} turns=${ev.result.num_turns ?? 0}`];
     }
-    return null;
+    return [];
+  }
+
+  if (backend === 'claude') {
+    if (ev.type === 'system' && ev.subtype === 'init') {
+      return [
+        `[init] session=${ev.session_id || '(pending)'} model=${ev.model || '-'} perm=${ev.permissionMode || '-'}`,
+      ];
+    }
+    if (ev.type === 'system' && ev.subtype === 'api_retry') {
+      return [
+        `[retry] attempt=${ev.attempt ?? '?'}/${ev.max_retries ?? '?'} status=${ev.error_status ?? '?'}`,
+      ];
+    }
+    if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
+      const out = [];
+      for (const blk of ev.message.content) {
+        if (!blk || typeof blk !== 'object') continue;
+        if (blk.type === 'thinking' && blk.thinking) {
+          const hl = extractReasoningHeadline(blk.thinking);
+          if (hl) out.push(`[focus] ${hl}`);
+        } else if (blk.type === 'tool_use') {
+          const detail = formatClaudeToolDetail(blk.name, blk.input);
+          out.push(`[tool:start] ${blk.name || 'tool'}${detail ? ` ${detail}` : ''}`);
+        } else if (blk.type === 'text' && blk.text) {
+          out.push(`[msg] ${truncate(blk.text.replace(/\s+/g, ' '), 120)}`);
+        }
+      }
+      return out;
+    }
+    if (ev.type === 'user' && Array.isArray(ev.message?.content)) {
+      const out = [];
+      for (const blk of ev.message.content) {
+        if (blk?.type === 'tool_result' && blk.is_error) {
+          const msg =
+            typeof blk.content === 'string'
+              ? blk.content
+              : Array.isArray(blk.content)
+                ? blk.content.map((c) => c?.text || '').join(' ')
+                : JSON.stringify(blk.content || '');
+          out.push(`[tool:err] ${truncate(msg.replace(/\s+/g, ' '), 120)}`);
+        }
+      }
+      return out;
+    }
+    if (ev.type === 'result') {
+      const cost =
+        typeof ev.total_cost_usd === 'number' ? ` cost=$${ev.total_cost_usd.toFixed(4)}` : '';
+      return [
+        `[result] subtype=${ev.subtype || (ev.is_error ? 'error' : 'success')} turns=${ev.num_turns ?? 0}${cost}`,
+      ];
+    }
+    return [];
   }
 
   // Codex JSONL
   if (ev.type === 'thread.started' && ev.thread_id) {
-    return `[init] session=${ev.thread_id}`;
+    return [`[init] session=${ev.thread_id}`];
   }
   if (ev.type === 'turn.failed') {
-    return `[error] turn failed: ${truncate(ev.error?.message || JSON.stringify(ev.error || ev), 120)}`;
+    return [`[error] turn failed: ${truncate(ev.error?.message || JSON.stringify(ev.error || ev), 120)}`];
   }
   if (ev.type === 'error') {
-    return `[error] ${truncate(ev.message || JSON.stringify(ev), 120)}`;
+    return [`[error] ${truncate(ev.message || JSON.stringify(ev), 120)}`];
   }
   if (ev.item) {
     const it = ev.item;
@@ -523,37 +717,37 @@ function formatProgressLineForLog(ev, backend) {
     const stepTag = m ? `[#${m[1]}] ` : '';
     if (ev.type === 'item.completed' && it.type === 'reasoning' && it.text) {
       const headline = extractReasoningHeadline(it.text);
-      return headline ? `${stepTag}[focus] ${headline}` : null;
+      return headline ? [`${stepTag}[focus] ${headline}`] : [];
     }
     if (ev.type === 'item.started' && it.type === 'command_execution' && it.command) {
-      return `${stepTag}[cmd:start] ${summarizeCommandPreview(it.command)}`;
+      return [`${stepTag}[cmd:start] ${summarizeCommandPreview(it.command)}`];
     }
     if (ev.type === 'item.completed' && it.type === 'command_execution' && it.command) {
       const code = it.exit_code !== undefined ? ` exit=${it.exit_code}` : '';
-      return `${stepTag}[cmd:done${code}] ${summarizeCommandPreview(it.command)}`;
+      return [`${stepTag}[cmd:done${code}] ${summarizeCommandPreview(it.command)}`];
     }
     if (ev.type === 'item.completed' && it.type === 'file_change') {
       const changes = Array.isArray(it.changes)
         ? it.changes.map((c) => `${c.kind || 'edit'}:${c.path}`).join(', ')
         : it.path || 'files updated';
-      return `${stepTag}[file] ${truncate(changes, 140)}`;
+      return [`${stepTag}[file] ${truncate(changes, 140)}`];
     }
     if (ev.type === 'item.started' && it.type === 'mcp_tool_call') {
-      return `${stepTag}[mcp:start] ${it.server || ''}/${it.tool || it.name || ''}`;
+      return [`${stepTag}[mcp:start] ${it.server || ''}/${it.tool || it.name || ''}`];
     }
     if (ev.type === 'item.completed' && it.type === 'mcp_tool_call') {
-      return `${stepTag}[mcp:done] ${it.server || ''}/${it.tool || it.name || ''}`;
+      return [`${stepTag}[mcp:done] ${it.server || ''}/${it.tool || it.name || ''}`];
     }
     if (ev.type === 'item.completed' && it.type === 'agent_message' && it.text) {
       const phase = it.phase ? `:${it.phase}` : '';
-      return `${stepTag}[msg${phase}] ${truncate(it.text.replace(/\s+/g, ' '), 120)}`;
+      return [`${stepTag}[msg${phase}] ${truncate(it.text.replace(/\s+/g, ' '), 120)}`];
     }
   }
   if (ev.type === 'turn.completed' && ev.usage) {
     const u = ev.usage;
-    return `[done] in=${u.input_tokens ?? 0} cached=${u.cached_input_tokens ?? 0} out=${u.output_tokens ?? 0}`;
+    return [`[done] in=${u.input_tokens ?? 0} cached=${u.cached_input_tokens ?? 0} out=${u.output_tokens ?? 0}`];
   }
-  return null;
+  return [];
 }
 
 function readActiveProgress(eventsPath, progressPath, backend, tailCount = 5) {
@@ -604,6 +798,7 @@ function readActiveProgress(eventsPath, progressPath, backend, tailCount = 5) {
     let lastStep = null;
     let lastFocus = null;
     let lastSummary = null;
+    let claudeAssistantEvents = 0;
     const fallbackRecent = [];
 
     for (let i = lines.length - 1; i >= 0; i--) {
@@ -615,8 +810,10 @@ function readActiveProgress(eventsPath, progressPath, backend, tailCount = 5) {
       }
 
       if (recentLines.length === 0 && fallbackRecent.length < tailCount) {
-        const pl = formatProgressLineForLog(ev, backend);
-        if (pl) fallbackRecent.push(pl);
+        const pls = formatProgressLinesForLog(ev, backend);
+        for (let j = pls.length - 1; j >= 0 && fallbackRecent.length < tailCount; j--) {
+          fallbackRecent.push(pls[j]);
+        }
       }
 
       if (backend === 'agy') {
@@ -632,6 +829,28 @@ function readActiveProgress(eventsPath, progressPath, backend, tailCount = 5) {
         }
         if (!lastSummary) {
           const formatted = formatAgyEvent(ev);
+          if (formatted) lastSummary = formatted;
+        }
+      } else if (backend === 'claude') {
+        if (ev.type === 'assistant') {
+          claudeAssistantEvents++;
+          if (Array.isArray(ev.message?.content)) {
+            for (let j = ev.message.content.length - 1; j >= 0; j--) {
+              const blk = ev.message.content[j];
+              if (!lastFocus && blk?.type === 'tool_use') {
+                const detail = formatClaudeToolDetail(blk.name, blk.input);
+                lastFocus = detail ? `${blk.name}: ${detail}` : blk.name;
+              } else if (!lastFocus && blk?.type === 'thinking' && blk.thinking) {
+                lastFocus = extractReasoningHeadline(blk.thinking);
+              }
+            }
+          }
+        }
+        if (ev.type === 'result' && ev.num_turns !== undefined && lastStep === null) {
+          lastStep = `#${ev.num_turns}`;
+        }
+        if (!lastSummary) {
+          const formatted = formatClaudeEvent(ev);
           if (formatted) lastSummary = formatted;
         }
       } else {
@@ -655,6 +874,7 @@ function readActiveProgress(eventsPath, progressPath, backend, tailCount = 5) {
       }
 
       if (
+        backend !== 'claude' &&
         lastStep !== null &&
         lastFocus &&
         lastSummary &&
@@ -662,6 +882,10 @@ function readActiveProgress(eventsPath, progressPath, backend, tailCount = 5) {
       ) {
         break;
       }
+    }
+
+    if (backend === 'claude' && lastStep === null && claudeAssistantEvents > 0) {
+      lastStep = `#${claudeAssistantEvents}`;
     }
 
     if (recentLines.length === 0 && fallbackRecent.length > 0) {
@@ -853,6 +1077,53 @@ function formatAgyEvent(ev) {
   return null;
 }
 
+function formatClaudeEvent(ev) {
+  if (!ev || typeof ev !== 'object') return null;
+
+  if (ev.type === 'system' && ev.subtype === 'init') {
+    const model = ev.model ? ` model=${ev.model}` : '';
+    const perm = ev.permissionMode ? ` perm=${ev.permissionMode}` : '';
+    return `[claude] session=${ev.session_id || '(pending)'}${model}${perm}`;
+  }
+  if (ev.type === 'system' && ev.subtype === 'api_retry') {
+    return `[claude][retry] attempt=${ev.attempt ?? '?'}/${ev.max_retries ?? '?'} status=${ev.error_status ?? '?'}`;
+  }
+  if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
+    const parts = [];
+    for (const blk of ev.message.content) {
+      if (!blk || typeof blk !== 'object') continue;
+      if (blk.type === 'tool_use') {
+        const detail = formatClaudeToolDetail(blk.name, blk.input);
+        parts.push(`[claude][tool] ${blk.name || 'tool'}${detail ? ` ${detail}` : ''}`);
+      } else if (blk.type === 'text' && blk.text) {
+        parts.push(`[claude][msg] ${truncate(blk.text.replace(/\s+/g, ' '), 160)}`);
+      }
+    }
+    return parts.length > 0 ? parts.join(' | ') : null;
+  }
+  if (ev.type === 'user' && Array.isArray(ev.message?.content)) {
+    for (const blk of ev.message.content) {
+      if (blk?.type === 'tool_result' && blk.is_error) {
+        const msg =
+          typeof blk.content === 'string'
+            ? blk.content
+            : Array.isArray(blk.content)
+              ? blk.content.map((c) => c?.text || '').join(' ')
+              : JSON.stringify(blk.content || '');
+        return `[claude][tool:err] ${truncate(msg.replace(/\s+/g, ' '), 140)}`;
+      }
+    }
+    return null;
+  }
+  if (ev.type === 'result') {
+    const u = ev.usage || {};
+    const cost = typeof ev.total_cost_usd === 'number' ? `, cost=$${ev.total_cost_usd.toFixed(4)}` : '';
+    const cached = (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
+    return `[claude] result subtype=${ev.subtype || (ev.is_error ? 'error' : 'success')} error=${Boolean(ev.is_error)} turns=${ev.num_turns ?? 0} (in=${u.input_tokens ?? 0}, cached=${cached}, out=${u.output_tokens ?? 0}${cost})`;
+  }
+  return null;
+}
+
 function resolveIdleTimeoutSec(flags, effectiveCfg, profilesConfig) {
   if (flags['idle-timeout'] !== undefined) {
     const n = Number(flags['idle-timeout']);
@@ -864,6 +1135,48 @@ function resolveIdleTimeoutSec(flags, effectiveCfg, profilesConfig) {
   if (effectiveCfg.idleTimeoutSec !== undefined) return Number(effectiveCfg.idleTimeoutSec);
   if (profilesConfig.defaultIdleTimeoutSec !== undefined) return Number(profilesConfig.defaultIdleTimeoutSec);
   return 600;
+}
+
+function resolveSpawnTarget(binary, args) {
+  if (process.platform !== 'win32') {
+    return { command: binary, args };
+  }
+  let cmdPath = null;
+  if (/\.(cmd|bat)$/i.test(binary) && fs.existsSync(binary)) {
+    cmdPath = binary;
+  } else if (!path.isAbsolute(binary) && !/\.(exe|com)$/i.test(binary)) {
+    const whereRes = spawnSync('where.exe', [binary], { encoding: 'utf8', windowsHide: true });
+    if (!whereRes.error && whereRes.status === 0) {
+      const candidates = (whereRes.stdout || '')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const exeMatch = candidates.find((c) => /\.(exe|com)$/i.test(c));
+      if (exeMatch) {
+        return { command: exeMatch, args };
+      }
+      const cmdMatch = candidates.find((c) => /\.(cmd|bat)$/i.test(c));
+      if (cmdMatch) {
+        cmdPath = cmdMatch;
+      }
+    }
+  }
+
+  if (cmdPath) {
+    try {
+      const content = fs.readFileSync(cmdPath, 'utf8');
+      const jsMatch = content.match(/"%(?:dp0|~dp0)%\\([^"\r\n]+\.(?:m?js|cjs))"/i);
+      if (jsMatch) {
+        const scriptPath = path.resolve(path.dirname(cmdPath), jsMatch[1]);
+        if (fs.existsSync(scriptPath)) {
+          return { command: process.execPath, args: [scriptPath, ...args] };
+        }
+      }
+    } catch {
+      // fall through
+    }
+  }
+  return { command: binary, args };
 }
 
 async function runWithWatchdog({
@@ -884,7 +1197,8 @@ async function runWithWatchdog({
   const progressStream = progressPath ? fs.createWriteStream(progressPath, { encoding: 'utf8' }) : null;
   const stderrStream = fs.createWriteStream(stderrPath, { encoding: 'utf8' });
 
-  const child = spawn(binary, args, {
+  const resolved = resolveSpawnTarget(binary, args);
+  const child = spawn(resolved.command, resolved.args, {
     cwd,
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -926,9 +1240,12 @@ async function runWithWatchdog({
     try {
       const ev = JSON.parse(line);
       if (progressStream) {
-        const pl = formatProgressLineForLog(ev, rawTag);
-        if (pl) {
-          progressStream.write(`[${formatLocalTimestamp()}] ${pl}\n`);
+        const pls = formatProgressLinesForLog(ev, rawTag);
+        if (pls.length > 0) {
+          const ts = formatLocalTimestamp();
+          for (const pl of pls) {
+            progressStream.write(`[${ts}] ${pl}\n`);
+          }
         }
       }
       onJsonLine(ev);
@@ -1376,6 +1693,290 @@ async function executeAgyBackend({
   };
 }
 
+async function executeClaudeBackend({
+  mode,
+  flags,
+  swarmId,
+  taskName,
+  agentName,
+  effectiveCfg,
+  profilesConfig,
+  prevRun,
+  sessionId,
+  cwd,
+  promptText,
+  schemaPath,
+  runId,
+  runDir,
+  eventsPath,
+  progressPath,
+  stderrPath,
+  lastMessagePath,
+  idleTimeoutSec,
+  startedAtIso,
+}) {
+  const claudeBin = profilesConfig.binaries?.claude || 'claude';
+  const model = flags.model || effectiveCfg.model;
+  const effort = flags.effort !== undefined ? flags.effort : effectiveCfg.effort || '';
+  const sandbox = flags.sandbox || effectiveCfg.sandbox || 'workspace-write';
+  const isReadOnly = sandbox === 'read-only';
+  const dangerouslyBypass =
+    !isReadOnly &&
+    Boolean(
+      flags['dangerously-bypass'] ||
+        effectiveCfg.dangerouslySkipPermissions ||
+        effectiveCfg.dangerouslyBypass ||
+        sandbox === 'danger-full-access'
+    );
+
+  const resolvedAuth = resolveClaudeAuth(flags, effectiveCfg);
+  if (effectiveCfg.requireApiKey && !resolvedAuth) {
+    throw new Error(
+      `Missing API key/token for agent "${agentName}" (claude backend, requireApiKey=true). Fill "agents.${agentName}.apiKey" in profiles.json or set SWARM_CLAUDE_API_KEY / ANTHROPIC_API_KEY.`
+    );
+  }
+  const resolvedBaseUrl = resolveClaudeBaseUrl(flags, effectiveCfg);
+  const baseUrl = resolvedBaseUrl.value;
+
+  const childEnv = { ...process.env };
+  delete childEnv.CLAUDECODE;
+  if (resolvedAuth) {
+    if (resolvedAuth.envVar === 'ANTHROPIC_API_KEY') {
+      childEnv.ANTHROPIC_API_KEY = resolvedAuth.value;
+      delete childEnv.ANTHROPIC_AUTH_TOKEN;
+    } else {
+      childEnv.ANTHROPIC_AUTH_TOKEN = resolvedAuth.value;
+      delete childEnv.ANTHROPIC_API_KEY;
+    }
+  }
+  if (baseUrl) {
+    childEnv.ANTHROPIC_BASE_URL = baseUrl;
+  }
+
+  const args = ['-p', '--output-format', 'stream-json', '--verbose'];
+  if (mode === 'resume') {
+    args.push('--resume', sessionId);
+    if (effectiveCfg.allowAccountSwitch) {
+      args.push('--allow-account-switch');
+    }
+  }
+  if (model) args.push('--model', model);
+  if (effort) args.push('--effort', effort);
+  if (effectiveCfg.fallbackModel) {
+    args.push('--fallback-model', String(effectiveCfg.fallbackModel));
+  }
+
+  const userAllowedTools = normalizeToolList(effectiveCfg.allowedTools);
+  const userDisallowedTools = normalizeToolList(effectiveCfg.disallowedTools);
+
+  let effectiveSandboxDisplay;
+  if (isReadOnly) {
+    args.push('--permission-mode', 'plan');
+    const mergedDisallowed = [...new Set([...CLAUDE_READONLY_DISALLOWED_TOOLS, ...userDisallowedTools])];
+    args.push('--disallowedTools', mergedDisallowed.join(','));
+    effectiveSandboxDisplay = 'read-only';
+  } else if (dangerouslyBypass) {
+    args.push('--dangerously-skip-permissions');
+    effectiveSandboxDisplay =
+      sandbox === 'danger-full-access' ? 'danger-full-access' : `${sandbox} (bypass-permissions)`;
+  } else {
+    const permMode = effectiveCfg.permissionMode || 'acceptEdits';
+    args.push('--permission-mode', permMode);
+    effectiveSandboxDisplay = `${sandbox} (${permMode})`;
+  }
+
+  if (userAllowedTools.length > 0) {
+    args.push('--allowedTools', userAllowedTools.join(','));
+  }
+  if (!isReadOnly && userDisallowedTools.length > 0) {
+    args.push('--disallowedTools', userDisallowedTools.join(','));
+  }
+  if (flags['disable-mcp'] || effectiveCfg.disableMcp) {
+    args.push('--strict-mcp-config');
+  }
+  if (flags.ephemeral) {
+    args.push('--no-session-persistence');
+  }
+  if (flags.bare || effectiveCfg.bare) {
+    args.push('--bare');
+  }
+  if (effectiveCfg.maxBudgetUsd !== undefined && effectiveCfg.maxBudgetUsd !== null && effectiveCfg.maxBudgetUsd !== '') {
+    args.push('--max-budget-usd', String(effectiveCfg.maxBudgetUsd));
+  }
+  if (effectiveCfg.appendSystemPrompt) {
+    args.push('--append-system-prompt', String(effectiveCfg.appendSystemPrompt));
+  }
+  if (schemaPath) {
+    const schemaObj = JSON.parse(stripBom(fs.readFileSync(schemaPath, 'utf8')));
+    args.push('--json-schema', JSON.stringify(schemaObj));
+  }
+
+  const endpointDisplay = baseUrl || '(default Anthropic API)';
+  const authDisplay = resolvedAuth
+    ? `${maskSecret(resolvedAuth.value)} (${resolvedAuth.envVar} via ${resolvedAuth.source})`
+    : 'native Claude login';
+  console.log(
+    `[swarm-worker] start run_id=${runId} task=${taskName || '(direct)'} agent=${agentName} backend=claude mode=${mode} model=${model || '(default)'}${effort ? ` effort=${effort}` : ''} sandbox=${effectiveSandboxDisplay} endpoint=${endpointDisplay} auth=${authDisplay} idle_timeout=${idleTimeoutSec}s cwd=${cwd}`
+  );
+  if (prevRun) {
+    console.log(`[swarm-worker] resuming parent_run=${prevRun.run_id} session=${sessionId}`);
+  }
+
+  let capturedSessionId = sessionId;
+  let ledgerRecorded = false;
+  let usage = null;
+  let lastAssistantText = '';
+  let lastAgentMessage = '';
+  let structuredReport = null;
+  let gotTerminalResult = false;
+  let resultIsError = false;
+  let resultSubtype = null;
+  let turnError = null;
+
+  const runningMeta = {
+    run_id: runId,
+    swarm_id: swarmId || null,
+    task: taskName || null,
+    agent: agentName,
+    backend: 'claude',
+    model,
+    effort: effort || null,
+    cwd,
+    wrapper_pid: process.pid,
+    child_pid: null,
+    session_id: capturedSessionId || null,
+    started_at: startedAtIso,
+    events_path: eventsPath,
+    progress_path: progressPath,
+  };
+  writeRunningMarker(runDir, runningMeta);
+
+  const captureSession = (sid) => {
+    if (!sid || (capturedSessionId === sid && ledgerRecorded)) return;
+    capturedSessionId = sid;
+    runningMeta.session_id = capturedSessionId;
+    writeRunningMarker(runDir, runningMeta);
+    ledgerRecorded = true;
+    recordLedgerEntry({
+      profilesConfig,
+      swarmId,
+      runId,
+      backend: 'claude',
+      taskName,
+      agentName,
+      model,
+      sessionId: capturedSessionId,
+      cwd,
+      status: 'running',
+    });
+  };
+
+  const { exitCode, idleTimedOut, stderrTail } = await runWithWatchdog({
+    binary: claudeBin,
+    args,
+    cwd,
+    env: childEnv,
+    stdinPayload: promptText,
+    idleTimeoutSec,
+    eventsPath,
+    progressPath,
+    stderrPath,
+    rawTag: 'claude',
+    onSpawn: (pid) => {
+      runningMeta.child_pid = pid;
+      writeRunningMarker(runDir, runningMeta);
+    },
+    onJsonLine: (ev) => {
+      if (ev.session_id) {
+        captureSession(ev.session_id);
+      }
+      if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
+        for (const blk of ev.message.content) {
+          if (blk?.type === 'text' && typeof blk.text === 'string' && blk.text.trim()) {
+            lastAssistantText = blk.text.trim();
+          }
+        }
+      }
+      if (ev.type === 'result') {
+        gotTerminalResult = true;
+        resultIsError = Boolean(ev.is_error);
+        resultSubtype = ev.subtype || null;
+        if (typeof ev.result === 'string' && ev.result.trim()) {
+          lastAgentMessage = ev.result.trim();
+        }
+        if (ev.structured_output !== undefined) {
+          structuredReport = ev.structured_output;
+        }
+        if (ev.usage || typeof ev.total_cost_usd === 'number') {
+          usage = {
+            ...(ev.usage || {}),
+            ...(typeof ev.total_cost_usd === 'number' ? { total_cost_usd: ev.total_cost_usd } : {}),
+            ...(typeof ev.num_turns === 'number' ? { num_turns: ev.num_turns } : {}),
+          };
+        }
+        if (resultIsError) {
+          if (Array.isArray(ev.errors) && ev.errors.length > 0) {
+            turnError = ev.errors.join('; ');
+          } else if (typeof ev.result === 'string' && ev.result.trim()) {
+            turnError = ev.result.trim();
+          } else {
+            turnError = `claude finished with subtype=${resultSubtype || 'error'}`;
+          }
+        }
+      }
+      const line = formatClaudeEvent(ev);
+      if (line) console.log(line);
+    },
+  });
+
+  if (!lastAgentMessage && lastAssistantText) {
+    lastAgentMessage = lastAssistantText;
+  }
+  if (!lastAgentMessage && structuredReport !== null) {
+    lastAgentMessage = JSON.stringify(structuredReport, null, 2);
+  }
+  if (lastAgentMessage) {
+    fs.writeFileSync(lastMessagePath, lastAgentMessage, 'utf8');
+  }
+
+  if (schemaPath && !structuredReport && lastAgentMessage) {
+    try {
+      structuredReport = JSON.parse(lastAgentMessage);
+    } catch {
+      structuredReport = null;
+    }
+  }
+
+  const missingTerminalResult = !idleTimedOut && exitCode === 0 && !gotTerminalResult;
+  const effectiveExitCode = idleTimedOut
+    ? 124
+    : exitCode === 0 && (resultIsError || missingTerminalResult)
+      ? 1
+      : exitCode;
+  const ok = !idleTimedOut && exitCode === 0 && gotTerminalResult && !resultIsError && !turnError;
+  const error = idleTimedOut
+    ? `Idle watchdog timeout: no stdout/stderr activity for ${idleTimeoutSec}s`
+    : turnError ||
+      (missingTerminalResult ? 'claude exited 0 without emitting a terminal result event' : null) ||
+      (exitCode !== 0 ? stderrTail.trim() || `claude exited with code ${exitCode}` : null);
+
+  return {
+    backend: 'claude',
+    model,
+    effort: effort || null,
+    sandbox: effectiveSandboxDisplay,
+    endpoint: baseUrl ? endpointDisplay : null,
+    session_id: capturedSessionId,
+    exit_code: effectiveExitCode,
+    ok,
+    usage,
+    error,
+    last_message: lastAgentMessage,
+    structured_report: structuredReport,
+    extraPaths: {},
+  };
+}
+
 async function executeWorker({ mode, flags, profilesConfig }) {
   const runStoreDir = expandHome(profilesConfig.runStoreDir || '~/.gemini/hybrid-swarm/runs');
   fs.mkdirSync(runStoreDir, { recursive: true });
@@ -1459,8 +2060,10 @@ async function executeWorker({ mode, flags, profilesConfig }) {
       outcome = await executeCodexBackend(commonCtx);
     } else if (backend === 'agy') {
       outcome = await executeAgyBackend(commonCtx);
+    } else if (backend === 'claude') {
+      outcome = await executeClaudeBackend(commonCtx);
     } else {
-      throw new Error(`Unsupported backend "${backend}". Expected "codex" or "agy".`);
+      throw new Error(`Unsupported backend "${backend}". Expected "codex", "agy", or "claude".`);
     }
   } finally {
     removeRunningMarker(runDir);
@@ -1586,8 +2189,15 @@ function cmdProfiles(profilesPath, profilesConfig) {
       console.log(`    approvalPolicy: ${cfg.approvalPolicy}`);
       console.log(`    subagents:      ${cfg.subagents}`);
       console.log(`    idleTimeoutSec: ${cfg.idleTimeoutSec ?? profilesConfig.defaultIdleTimeoutSec ?? 600}`);
+    } else if (cfg.backend === 'claude') {
+      const auth = resolveClaudeAuth({}, cfg);
+      const u = resolveClaudeBaseUrl({}, cfg);
+      console.log(`    sandbox:        ${cfg.sandbox || 'workspace-write'}`);
+      console.log(`    auth:           ${auth ? `${maskSecret(auth.value)} (${auth.envVar} via ${auth.source})` : 'native Claude login'}`);
+      console.log(`    baseUrl:        ${u.value ? `${u.value} (${u.source})` : '(default Anthropic API)'}`);
+      console.log(`    bypassPerms:    ${Boolean(cfg.dangerouslySkipPermissions || cfg.dangerouslyBypass)}`);
+      console.log(`    idleTimeoutSec: ${cfg.idleTimeoutSec ?? profilesConfig.defaultIdleTimeoutSec ?? 600}`);
     }
-    if (cfg.description) console.log(`    description:    ${cfg.description}`);
   }
 }
 
@@ -1595,6 +2205,7 @@ function formatAgentCliDisplay(backend) {
   if (backend === 'antigravity') return 'Antigravity (Native)';
   if (backend === 'codex') return 'Codex CLI';
   if (backend === 'agy') return 'Antigravity CLI (`agy`)';
+  if (backend === 'claude') return 'Claude Code CLI';
   return backend || 'Unknown';
 }
 
@@ -1636,7 +2247,7 @@ function renderRoutingTableMarkdown(profilesConfig) {
     let modeDisplay = 'Native';
     if (merged.backend === 'antigravity') {
       modeDisplay = tcfg.intervalSec ? `Every \`${tcfg.intervalSec}s\`` : 'Native';
-    } else if (merged.backend === 'codex') {
+    } else if (merged.backend === 'codex' || merged.backend === 'claude') {
       const sb = merged.sandbox || 'workspace-write';
       modeDisplay = `\`${sb}\``;
     } else if (merged.backend === 'agy') {
@@ -1805,6 +2416,37 @@ function cmdLedgers(flags, profilesConfig) {
   }
 }
 
+function cleanupClaudeSession(sessionId) {
+  const claudeConfigDir = process.env.CLAUDE_CONFIG_DIR
+    ? expandHome(process.env.CLAUDE_CONFIG_DIR)
+    : path.join(os.homedir(), '.claude');
+  const projectsDir = path.join(claudeConfigDir, 'projects');
+  if (!fs.existsSync(projectsDir)) {
+    return { status: 'already_gone', deletedCount: 0 };
+  }
+
+  let deletedCount = 0;
+  const projectDirs = fs
+    .readdirSync(projectsDir, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => path.join(projectsDir, d.name));
+
+  for (const projDir of projectDirs) {
+    const jsonlPath = path.join(projDir, `${sessionId}.jsonl`);
+    if (fs.existsSync(jsonlPath)) {
+      fs.unlinkSync(jsonlPath);
+      deletedCount++;
+    }
+    const subDirPath = path.join(projDir, sessionId);
+    if (fs.existsSync(subDirPath) && fs.statSync(subDirPath).isDirectory()) {
+      fs.rmSync(subDirPath, { recursive: true, force: true });
+      deletedCount++;
+    }
+  }
+
+  return { status: deletedCount > 0 ? 'deleted' : 'already_gone', deletedCount };
+}
+
 function cmdCleanup(flags, profilesConfig) {
   const runStoreDir = expandHome(profilesConfig.runStoreDir || '~/.gemini/hybrid-swarm/runs');
   const ledgerRoot = getLedgerStoreDir(profilesConfig);
@@ -1887,14 +2529,34 @@ function cmdCleanup(flags, profilesConfig) {
       continue;
     }
 
+    if (e.backend === 'claude') {
+      try {
+        const cRes = cleanupClaudeSession(e.session_id);
+        if (cRes.status === 'deleted') {
+          console.log(`  - DELETED [claude] session=${e.session_id} (task=${e.task || '-'})`);
+          summary.push({ backend: 'claude', session_id: e.session_id, outcome: 'deleted' });
+        } else {
+          console.log(`  - ALREADY_GONE [claude] session=${e.session_id}`);
+          summary.push({ backend: 'claude', session_id: e.session_id, outcome: 'already_gone' });
+        }
+      } catch (err) {
+        failures++;
+        console.log(`  - FAILED [claude] session=${e.session_id}: ${truncate(err.message, 200)}`);
+        summary.push({ backend: 'claude', session_id: e.session_id, outcome: 'failed', detail: err.message });
+      }
+      continue;
+    }
+
     let res;
     if (e.backend === 'codex') {
-      res = spawnSync(codexBin, ['delete', '--force', e.session_id], {
+      const target = resolveSpawnTarget(codexBin, ['delete', '--force', e.session_id]);
+      res = spawnSync(target.command, target.args, {
         encoding: 'utf8',
         windowsHide: true,
       });
     } else if (e.backend === 'agy') {
-      res = spawnSync(agyBin, ['conversations', 'clean', '--yes', e.session_id], {
+      const target = resolveSpawnTarget(agyBin, ['conversations', 'clean', '--yes', e.session_id]);
+      res = spawnSync(target.command, target.args, {
         encoding: 'utf8',
         windowsHide: true,
       });
@@ -1989,15 +2651,44 @@ function cmdList(flags, profilesConfig) {
 function cmdDoctor(profilesPath, profilesConfig) {
   const codexBin = profilesConfig.binaries?.codex || 'codex';
   const agyBin = profilesConfig.binaries?.agy || 'agy';
+  const claudeBin = profilesConfig.binaries?.claude || 'claude';
 
-  const codexVer = spawnSync(codexBin, ['--version'], { encoding: 'utf8', windowsHide: true });
-  const okCodex = !codexVer.error && codexVer.status === 0;
+  const usedAgents = new Set();
+  const usedBackends = new Set();
+  for (const tcfg of Object.values(profilesConfig.tasks || {})) {
+    if (!tcfg?.agent) continue;
+    usedAgents.add(tcfg.agent);
+    try {
+      const acfg = resolveAgentConfig(profilesConfig, tcfg.agent);
+      if (acfg.backend) usedBackends.add(acfg.backend);
+    } catch {
+      // reported below in agents/tasks validation
+    }
+  }
 
-  const agyVer = spawnSync(agyBin, ['--version'], { encoding: 'utf8', windowsHide: true });
-  const okAgy = !agyVer.error && agyVer.status === 0;
+  const probeBinary = (bin, label, backendKey, prefix = '') => {
+    const target = resolveSpawnTarget(bin, ['--version']);
+    const res = spawnSync(target.command, target.args, { encoding: 'utf8', windowsHide: true });
+    const ok = !res.error && res.status === 0;
+    const required = usedBackends.has(backendKey);
+    if (ok) {
+      console.log(`${label.padEnd(16)}${bin} (${prefix}${res.stdout.trim()})`);
+      return true;
+    }
+    if (required) {
+      console.log(
+        `${label.padEnd(16)}${bin} (MISSING [REQUIRED by active tasks]: ${res.error?.message || res.stderr.trim()})`
+      );
+      return false;
+    }
+    console.log(`${label.padEnd(16)}${bin} (OPTIONAL — not installed; unused by active tasks)`);
+    return true;
+  };
 
-  console.log(`codex_binary:   ${codexBin} (${okCodex ? codexVer.stdout.trim() : 'MISSING: ' + (codexVer.error?.message || codexVer.stderr)})`);
-  console.log(`agy_binary:     ${agyBin} (${okAgy ? 'agy ' + agyVer.stdout.trim() : 'MISSING: ' + (agyVer.error?.message || agyVer.stderr)})`);
+  const okCodex = probeBinary(codexBin, 'codex_binary:', 'codex');
+  const okAgy = probeBinary(agyBin, 'agy_binary:', 'agy', 'agy ');
+  const okClaude = probeBinary(claudeBin, 'claude_binary:', 'claude');
+
   console.log(`node_version:   ${process.version}`);
   console.log(`profiles_file:  ${profilesPath}`);
 
@@ -2016,7 +2707,7 @@ function cmdDoctor(profilesPath, profilesConfig) {
     }
   }
 
-  let healthy = okCodex && okAgy;
+  let healthy = okCodex && okAgy && okClaude;
   console.log('');
   console.log('agents:');
   for (const [name, rawCfg] of Object.entries(profilesConfig.agents || {})) {
@@ -2029,6 +2720,7 @@ function cmdDoctor(profilesPath, profilesConfig) {
       continue;
     }
     const extNote = rawCfg.extends ? ` (extends ${rawCfg.extends})` : '';
+    const isActive = usedAgents.has(name);
     if (cfg.backend === 'antigravity') {
       console.log(`  - ${name} [antigravity]${extNote}: llm=${cfg.model} -> OK (native)`);
     } else if (cfg.backend === 'codex') {
@@ -2037,21 +2729,40 @@ function cmdDoctor(profilesPath, profilesConfig) {
         found === true
           ? 'OK (in models_cache)'
           : found === false
-            ? 'WARNING (not in ~/.codex/models_cache.json)'
+            ? isActive
+              ? 'WARNING (not in ~/.codex/models_cache.json)'
+              : 'OPTIONAL_WARNING (not in models_cache; unused by active tasks)'
             : 'unchecked';
-      if (found === false) healthy = false;
+      if (found === false && isActive) healthy = false;
       console.log(`  - ${name} [codex]${extNote}: llm=${cfg.model} effort=${cfg.effort} -> ${status}`);
     } else if (cfg.backend === 'agy') {
       const k = resolveAgyApiKey({}, cfg);
       const u = resolveAgyBaseUrl({}, cfg);
       const keyStatus = k
         ? `OK (${maskSecret(k.value)} via ${k.source})`
-        : `ACTION_REQUIRED (fill agents.${name}.apiKey in profiles.json or set SWARM_AGY_API_KEY)`;
+        : isActive
+          ? `ACTION_REQUIRED (fill agents.${name}.apiKey in profiles.json or set SWARM_AGY_API_KEY)`
+          : `OPTIONAL_UNSET (unused by active tasks)`;
       const urlStatus = u.value
         ? `${u.value} (via ${u.source})`
         : 'default Gemini API (fill agents.' + name + '.baseUrl in profiles.json if using 3rd-party proxy)';
-      if (!k) healthy = false;
+      if (!k && isActive) healthy = false;
       console.log(`  - ${name} [agy]${extNote}: llm=${cfg.model} key=${keyStatus} endpoint=${urlStatus}`);
+    } else if (cfg.backend === 'claude') {
+      const auth = resolveClaudeAuth({}, cfg);
+      const u = resolveClaudeBaseUrl({}, cfg);
+      const authStatus = auth
+        ? `OK (${maskSecret(auth.value)} via ${auth.source})`
+        : cfg.requireApiKey
+          ? isActive
+            ? `ACTION_REQUIRED (fill agents.${name}.apiKey in profiles.json or set SWARM_CLAUDE_API_KEY)`
+            : `OPTIONAL_UNSET (unused by active tasks)`
+          : 'OK (native Claude login)';
+      const urlStatus = u.value ? `${u.value} (via ${u.source})` : 'default Anthropic API';
+      if (cfg.requireApiKey && !auth && isActive) healthy = false;
+      console.log(
+        `  - ${name} [claude]${extNote}: llm=${cfg.model}${cfg.effort ? ` effort=${cfg.effort}` : ''} auth=${authStatus} endpoint=${urlStatus}`
+      );
     } else {
       healthy = false;
       console.log(`  - ${name}${extNote}: INVALID backend "${cfg.backend}"`);
@@ -2099,8 +2810,8 @@ Common options:
   --task <task_name>                    Task from profiles.json (plan_review, implement, test_regression, fix_test_failure, fix_review_defect)
   --swarm-id <id>                       Swarm ledger ID to group & later cleanup only this task's CLI sessions
   --role <coder|tester|fixer|reviewer>  Legacy alias mapped via roleAliases in profiles.json
-  --agent <agent_name>                  Override target agent from profiles.json (astra, sol, agy_tester)
-  --backend <codex|agy>                 Override backend
+  --agent <agent_name>                  Override target agent from profiles.json (astra, sol, agy_tester, claude_sonnet)
+  --backend <codex|agy|claude>          Override backend
   --cwd <dir>                           Working directory (default: current directory)
   --prompt-file <path>                  UTF-8 prompt file (recommended on Windows)
   --prompt <text>                       Inline prompt string
@@ -2116,17 +2827,18 @@ Cleanup options:
   --dry-run                             Preview which sessions would be deleted without deleting
   --purge-runs                          Also remove local run logs & ledger folder after deleting CLI sessions
 
-Codex-only options:
+Codex / Claude options:
   --sandbox <mode>                      Override sandbox (read-only|workspace-write|danger-full-access)
-  --disable-mcp                         Start Codex with mcp_servers={} for faster startup
-  --dangerously-bypass                  Pass --dangerously-bypass-approvals-and-sandbox
-  --ephemeral                           Do not persist Codex session
+  --disable-mcp                         Disable MCP servers (Codex: mcp_servers={}; Claude: --strict-mcp-config)
+  --dangerously-bypass                  Bypass permission/sandbox checks (not applied in read-only sandbox)
+  --ephemeral                           Do not persist session (Codex: --ephemeral; Claude: --no-session-persistence)
+  --bare                                Claude-only: pass --bare for minimal deterministic startup
 
-Agy-only options:
-  --api-key-env <VAR>                   Environment variable holding the third-party API key
-  --base-url <URL>                      Override third-party Gemini-compatible base URL
+Agy / Claude API options:
+  --api-key-env <VAR>                   Environment variable holding the API key
+  --base-url <URL>                      Override custom API base URL
   --base-url-env <VAR>                  Environment variable holding the base URL
-  --custom-model-name <name>            Override customModelsConfig modelName (default: gemini-api://<model>)
+  --custom-model-name <name>            Agy-only: override customModelsConfig modelName (default: gemini-api://<model>)
 `);
 }
 
