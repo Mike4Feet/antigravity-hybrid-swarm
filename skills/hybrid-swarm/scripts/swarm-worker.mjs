@@ -1,24 +1,27 @@
 #!/usr/bin/env node
 /**
- * swarm-worker.mjs (v0.3.0)
+ * swarm-worker.mjs (v0.3.1)
  *
- * Zero-dependency tri-backend runner with two-layer (`agents` + `tasks`) routing
+ * Zero-dependency tri-backend runner with two-layer (`agents` + `tasks`) routing,
+ * ordered multi-agent failover (`tasks.<task>.agents: [agentA, agentB]`), and
+ * automatic context compaction (`contextContinuity: "auto" | "compact" | "resume"`)
  * bridging Antigravity Swarm to:
  *   1. OpenAI Codex CLI  (`backend: "codex"`  -> `codex exec` / `codex exec resume`)
  *   2. Antigravity CLI   (`backend: "agy"`    -> `agy --input-format stream-json --output-format stream-json --settings <tmp>`)
  *   3. Claude Code CLI   (`backend: "claude"` -> `claude -p --output-format stream-json --verbose [--resume <id>]`)
  *
  * Key guarantees:
- * - Supports direct `apiKey` / `authToken` / `baseUrl` in `profiles.json`
- *   (instant apply, no App restart) while keeping dedicated env vars
- *   (`SWARM_AGY_*`, `SWARM_CLAUDE_*`) and CLI flags higher priority:
- *   CLI flag > SWARM_* env > profiles.json > generic fallback env.
+ * - Ordered task failover: if `agentA` fails at startup (404/auth/quota/missing CLI),
+ *   immediately falls back to `agentB`; if `agentA` fails mid-run after partial
+ *   progress, automatically compacts progress via `tasks.context_compact` and
+ *   hands off to `agentB` in a clean session.
+ * - Context continuity (`auto` / `compact` / `resume` / `fresh`): avoids cold-cache
+ *   token snowballs on expired or cross-model/cross-CLI resumes by compacting
+ *   prior lineage + live Git state via a lightweight model (e.g. Helium).
+ * - Blocks unauthorized `--agent` overrides that are not in `tasks.<task>.agents`
+ *   (unless `--allow-agent-override` is explicitly passed for manual debugging).
  * - Credentials are passed strictly via child process memory (`env`) and masked
  *   in every log, `profiles`, `doctor`, and `result.json` output.
- * - Never touches global `~/.gemini/antigravity-cli/settings.json` or desktop
- *   App OAuth sessions; fails fast if an `agy` API key is missing.
- * - Supports Claude Code native subscription login (`claude auth`), Anthropic
- *   API keys, and third-party Anthropic-compatible proxies.
  * - Stdin prompt delivery with immediate EOF close + UTF-8 BOM stripping.
  * - Built-in 0-token Idle Watchdog (`--idle-timeout <sec>`), killing hung
  *   child process trees cleanly with exit code 124.
@@ -46,6 +49,7 @@ const BOOLEAN_FLAGS = new Set([
   'subagents',
   'no-subagents',
   'bare',
+  'allow-agent-override',
   'json-result',
   'dry-run',
   'purge-runs',
@@ -54,6 +58,9 @@ const BOOLEAN_FLAGS = new Set([
 
 const SWARM_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const VALID_CONTINUITY_MODES = new Set(['auto', 'compact', 'resume', 'fresh']);
+const DEFAULT_COMPACTOR_TASK = 'context_compact';
+const DEFAULT_COMPACT_TTL_SEC = 300;
 
 const DEFAULT_AGY_API_KEY_ENVS = ['SWARM_AGY_API_KEY', 'GEMINI_API_KEY'];
 const DEFAULT_AGY_BASE_URL_ENVS = ['SWARM_AGY_BASE_URL', 'GOOGLE_GEMINI_BASE_URL'];
@@ -80,6 +87,7 @@ const TASK_OVERRIDABLE_KEYS = [
   'maxBudgetUsd',
   'appendSystemPrompt',
   'bare',
+  'noTools',
   'requireApiKey',
   'allowAccountSwitch',
   'toolPermission',
@@ -420,7 +428,57 @@ function mergeAgentAndTask(agentCfg, taskCfg) {
   return merged;
 }
 
-function resolveExecutionTarget({ flags, profilesConfig, prevRun }) {
+function resolveTaskAgentNames(taskCfg) {
+  if (!taskCfg || typeof taskCfg !== 'object') return [];
+  if (Array.isArray(taskCfg.agents)) {
+    const seen = new Set();
+    const list = [];
+    for (const item of taskCfg.agents) {
+      const name = typeof item === 'string' ? item.trim() : '';
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        list.push(name);
+      }
+    }
+    return list;
+  }
+  if (typeof taskCfg.agent === 'string' && taskCfg.agent.trim().length > 0) {
+    return [taskCfg.agent.trim()];
+  }
+  return [];
+}
+
+function resolveContinuityPolicy(flags, taskCfg, profilesConfig) {
+  const raw = String(
+    flags.continuity || taskCfg?.continuity || profilesConfig.contextContinuity || 'auto'
+  )
+    .trim()
+    .toLowerCase();
+  if (!VALID_CONTINUITY_MODES.has(raw)) {
+    throw new Error(
+      `Invalid continuity mode "${raw}". Expected one of: [${[...VALID_CONTINUITY_MODES].join(', ')}].`
+    );
+  }
+  return raw;
+}
+
+function resolveCompactTtlSec(flags, taskCfg, profilesConfig) {
+  const raw =
+    flags['compact-ttl'] !== undefined
+      ? flags['compact-ttl']
+      : taskCfg?.compactCacheTtlSec !== undefined
+        ? taskCfg.compactCacheTtlSec
+        : profilesConfig.compactCacheTtlSec !== undefined
+          ? profilesConfig.compactCacheTtlSec
+          : DEFAULT_COMPACT_TTL_SEC;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new Error(`Invalid compact cache TTL seconds: ${raw}`);
+  }
+  return n;
+}
+
+function resolveExecutionPlan({ flags, profilesConfig, prevRun }) {
   const aliases = profilesConfig.roleAliases || {};
   let requestedTask = null;
 
@@ -437,6 +495,7 @@ function resolveExecutionTarget({ flags, profilesConfig, prevRun }) {
   }
 
   let taskCfg = null;
+  let configuredAgents = [];
   if (requestedTask) {
     taskCfg = profilesConfig.tasks?.[requestedTask];
     if (!taskCfg) {
@@ -446,35 +505,63 @@ function resolveExecutionTarget({ flags, profilesConfig, prevRun }) {
         `Unknown task/role "${flags.task || flags.role || requestedTask}". Available tasks: [${validTasks}]${validAliases ? `; aliases: [${validAliases}]` : ''}.`
       );
     }
+    configuredAgents = resolveTaskAgentNames(taskCfg);
+    if (configuredAgents.length === 0) {
+      throw new Error(
+        `Task "${requestedTask}" has no configured agents. Set "tasks.${requestedTask}.agents": ["<agent>"] in profiles.json.`
+      );
+    }
   }
 
-  const agentName = flags.agent || taskCfg?.agent || prevRun?.agent;
-  if (!agentName) {
+  let candidateNames = [];
+  if (flags.agent) {
+    const requestedAgent = String(flags.agent).trim();
+    if (
+      requestedTask &&
+      !configuredAgents.includes(requestedAgent) &&
+      !flags['allow-agent-override']
+    ) {
+      throw new Error(
+        `Agent "${requestedAgent}" is not authorized for task "${requestedTask}" (configured agents: [${configuredAgents.join(', ')}]). Edit "tasks.${requestedTask}.agents" in profiles.json, or pass --allow-agent-override for manual CLI debugging.`
+      );
+    }
+    candidateNames = [requestedAgent];
+  } else if (configuredAgents.length > 0) {
+    candidateNames = configuredAgents;
+  } else if (prevRun?.agent) {
+    candidateNames = [prevRun.agent];
+  } else {
     throw new Error('Could not resolve target agent. Specify --task <task> or --agent <agent>.');
   }
-  const agentCfg = resolveAgentConfig(profilesConfig, agentName);
 
-  const effectiveCfg = mergeAgentAndTask(agentCfg, taskCfg);
-  const backend = flags.backend || effectiveCfg.backend;
+  const candidates = candidateNames.map((agentName) => {
+    const agentCfg = resolveAgentConfig(profilesConfig, agentName);
+    const effectiveCfg = mergeAgentAndTask(agentCfg, taskCfg);
+    const backend = flags.backend || effectiveCfg.backend;
+    return {
+      agentName,
+      agentCfg,
+      effectiveCfg,
+      backend,
+    };
+  });
 
-  if (backend === 'antigravity') {
+  if (candidates.length === 1 && candidates[0].backend === 'antigravity') {
     throw new Error(
-      `Task "${requestedTask || '(direct)'}" routes to agent "${agentName}" (backend=antigravity, model="${effectiveCfg.model}"). This task runs natively inside Antigravity Swarm—do not invoke swarm-worker.mjs for it.`
+      `Task "${requestedTask || '(direct)'}" routes to agent "${candidates[0].agentName}" (backend=antigravity, model="${candidates[0].effectiveCfg.model}"). This task runs natively inside Antigravity Swarm—do not invoke swarm-worker.mjs for it.`
     );
   }
-  if (prevRun?.backend && prevRun.backend !== backend) {
+  const nativeInChain = candidates.find((c) => c.backend === 'antigravity');
+  if (nativeInChain) {
     throw new Error(
-      `Cannot resume run "${prevRun.run_id}" (backend=${prevRun.backend}) using backend "${backend}" (task=${requestedTask || '(direct)'}).`
+      `Task "${requestedTask || '(direct)'}" mixes native Antigravity agent "${nativeInChain.agentName}" inside multi-agent failover list [${candidateNames.join(', ')}]. Only external CLI agents (codex, agy, claude) can be used in swarm-worker.mjs failover chains.`
     );
   }
 
   return {
     taskName: requestedTask,
     taskCfg,
-    agentName,
-    agentCfg,
-    effectiveCfg,
-    backend,
+    candidates,
   };
 }
 
@@ -950,7 +1037,9 @@ function recordLedgerEntry({ profilesConfig, swarmId, runId, backend, taskName, 
   if (!swarmId || !sessionId) return null;
   const ledgerDir = path.join(getLedgerStoreDir(profilesConfig), swarmId);
   fs.mkdirSync(ledgerDir, { recursive: true });
-  const entryPath = path.join(ledgerDir, `${runId}.json`);
+  const safeBackend = String(backend || 'cli').replace(/[^a-zA-Z0-9_-]/g, '');
+  const safeSid = String(sessionId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'session';
+  const entryPath = path.join(ledgerDir, `${runId}-${safeBackend}-${safeSid}.json`);
   const payload = {
     swarm_id: swarmId,
     run_id: runId,
@@ -1800,6 +1889,9 @@ async function executeClaudeBackend({
   if (flags.bare || effectiveCfg.bare) {
     args.push('--bare');
   }
+  if (effectiveCfg.noTools) {
+    args.push('--tools', '');
+  }
   if (effectiveCfg.maxBudgetUsd !== undefined && effectiveCfg.maxBudgetUsd !== null && effectiveCfg.maxBudgetUsd !== '') {
     args.push('--max-budget-usd', String(effectiveCfg.maxBudgetUsd));
   }
@@ -1977,6 +2069,662 @@ async function executeClaudeBackend({
   };
 }
 
+function smartExcerpt(text, maxChars, headRatio = 0.6) {
+  if (!text || typeof text !== 'string') return '';
+  const clean = stripBom(text).trim();
+  if (clean.length <= maxChars) return clean;
+  const headLen = Math.max(200, Math.floor(maxChars * headRatio));
+  const tailLen = Math.max(200, maxChars - headLen - 40);
+  return `${clean.slice(0, headLen)}\n\n... [truncated ${clean.length - headLen - tailLen} chars] ...\n\n${clean.slice(-tailLen)}`;
+}
+
+function extractHighSignalProgress(progressPath, maxChars = 4500) {
+  if (!progressPath || !fs.existsSync(progressPath)) return '';
+  try {
+    const lines = stripBom(fs.readFileSync(progressPath, 'utf8'))
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const highSignal = lines.filter(
+      (l) =>
+        /\[(file|focus|msg|error|tool:err|cmd:done|tool:done|mcp:done)/.test(l) &&
+        !/\[(init|result)\b/.test(l)
+    );
+    const chosen = highSignal.length > 0 ? highSignal : lines;
+    const joined = chosen.join('\n');
+    return smartExcerpt(joined, maxChars, 0.35);
+  } catch {
+    return '';
+  }
+}
+
+function extractPartialMessagesFromEvents(eventsPath, backend, maxChars = 5000) {
+  if (!eventsPath || !fs.existsSync(eventsPath)) return '';
+  try {
+    const stat = fs.statSync(eventsPath);
+    const readSize = Math.min(stat.size, 262144);
+    const fd = fs.openSync(eventsPath, 'r');
+    const buf = Buffer.alloc(readSize);
+    fs.readSync(fd, buf, 0, readSize, Math.max(0, stat.size - readSize));
+    fs.closeSync(fd);
+    const lines = buf
+      .toString('utf8')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    const snippets = [];
+    for (const line of lines) {
+      let ev;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (backend === 'codex') {
+        if (ev.type === 'item.completed' && ev.item?.type === 'agent_message' && ev.item.text) {
+          snippets.push(ev.item.text.trim());
+        }
+      } else if (backend === 'claude') {
+        if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
+          for (const blk of ev.message.content) {
+            if (blk?.type === 'text' && typeof blk.text === 'string' && blk.text.trim()) {
+              snippets.push(blk.text.trim());
+            }
+          }
+        }
+      } else if (backend === 'agy') {
+        if (
+          ev.event === 'step_update' &&
+          ev.step_update?.step_type === 'agent_response' &&
+          ev.step_update?.state === 'DONE' &&
+          ev.step_update?.text_delta
+        ) {
+          snippets.push(String(ev.step_update.text_delta).trim());
+        }
+      }
+    }
+    if (snippets.length === 0) return '';
+    return smartExcerpt(snippets.slice(-8).join('\n\n'), maxChars, 0.35);
+  } catch {
+    return '';
+  }
+}
+
+function hasMeaningfulAttemptProgress({ outcome, progressPath, gitBefore, gitAfter }) {
+  if (gitBefore?.is_git_repo && gitAfter?.is_git_repo) {
+    if (
+      gitBefore.head !== gitAfter.head ||
+      gitBefore.status_short !== gitAfter.status_short ||
+      gitBefore.diff_stat !== gitAfter.diff_stat
+    ) {
+      return true;
+    }
+  }
+  if (typeof outcome?.last_message === 'string' && outcome.last_message.trim().length > 40) {
+    return true;
+  }
+  if (progressPath && fs.existsSync(progressPath)) {
+    try {
+      const lines = stripBom(fs.readFileSync(progressPath, 'utf8'))
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const substantive = lines.filter(
+        (l) => !/^\[[^\]]+\]\s+(?:\[#\d+\]\s+)?\[(init|result|error|retry|done)\b/.test(l)
+      );
+      if (substantive.length >= 1) return true;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
+function walkRunLineage(runStoreDir, prevRun, maxDepth = 6) {
+  if (!prevRun) return { baselineCompacted: '', nodes: [] };
+  const chain = [];
+  const visited = new Set();
+  let cur = prevRun;
+  let baselineCompacted = '';
+
+  while (cur && chain.length < maxDepth && !visited.has(cur.run_id)) {
+    visited.add(cur.run_id);
+    const dir = cur.paths?.run_dir || resolveRunDir(runStoreDir, cur.run_id);
+    const compactedPath = path.join(dir, 'compacted_context.md');
+    const hasCompacted = fs.existsSync(compactedPath);
+    chain.push({ run: cur, dir, compactedPath: hasCompacted ? compactedPath : null });
+    if (hasCompacted) {
+      try {
+        baselineCompacted = smartExcerpt(fs.readFileSync(compactedPath, 'utf8'), 10000, 0.5);
+      } catch {
+        baselineCompacted = '';
+      }
+      break;
+    }
+    const nextParentId = cur.compacted_from_run_id || cur.parent_run_id;
+    if (!nextParentId) break;
+    try {
+      cur = loadPreviousRun(runStoreDir, nextParentId);
+    } catch {
+      break;
+    }
+  }
+
+  chain.reverse();
+  return { baselineCompacted, nodes: chain };
+}
+
+function buildCompactionSourceBundle({
+  runStoreDir,
+  prevRun,
+  interruptedAttempts,
+  cwd,
+  gitSnapshot,
+  currentTaskName,
+  originalPromptText,
+}) {
+  const { baselineCompacted, nodes } = walkRunLineage(runStoreDir, prevRun, 6);
+  const sections = [];
+
+  if (baselineCompacted) {
+    sections.push(`## Earlier Compacted Baseline\n\n${baselineCompacted}`);
+  }
+
+  if (nodes.length > 0) {
+    const nodeBlocks = [];
+    for (const { run, dir } of nodes) {
+      const promptPath = run.paths?.prompt || path.join(dir, 'prompt.txt');
+      const progressPath = run.paths?.progress || path.join(dir, 'progress.log');
+      const lastMsgPath = run.paths?.last_message || path.join(dir, 'last_message.txt');
+
+      const promptExcerpt = fs.existsSync(promptPath)
+        ? smartExcerpt(fs.readFileSync(promptPath, 'utf8'), 2800, 0.65)
+        : '';
+      const progressExcerpt = extractHighSignalProgress(progressPath, 3500);
+      const rawLastMsg =
+        run.last_message ||
+        (fs.existsSync(lastMsgPath) ? fs.readFileSync(lastMsgPath, 'utf8') : '');
+      const lastMsgExcerpt = smartExcerpt(rawLastMsg, 5500, 0.45);
+
+      const parts = [
+        `### Run ${run.run_id} (task=${run.task || '-'}, agent=${run.agent || '-'} [${run.backend}:${run.model}], ok=${run.ok})`,
+      ];
+      if (run.error) parts.push(`- Error: ${truncate(run.error, 400)}`);
+      if (promptExcerpt) parts.push(`#### Task Prompt Excerpt\n${promptExcerpt}`);
+      if (progressExcerpt) parts.push(`#### Key Actions & File/Tool Trace\n\`\`\`text\n${progressExcerpt}\n\`\`\``);
+      if (lastMsgExcerpt) parts.push(`#### Outcome / Final Report\n${lastMsgExcerpt}`);
+      nodeBlocks.push(parts.join('\n\n'));
+    }
+    sections.push(`## Prior Run Lineage (${nodes.length} run(s))\n\n${nodeBlocks.join('\n\n---\n\n')}`);
+  }
+
+  if (Array.isArray(interruptedAttempts) && interruptedAttempts.length > 0) {
+    const attBlocks = interruptedAttempts.map((att, idx) => {
+      const parts = [
+        `### Interrupted Attempt #${idx + 1}: agent=${att.agent} [${att.backend}:${att.model}] (duration=${(att.duration_ms / 1000).toFixed(1)}s, exit=${att.exit_code})`,
+        `- Failure reason: ${att.error || 'unknown error'}`,
+      ];
+      if (att.progress_excerpt) {
+        parts.push(`#### Partial Progress Trace Before Interruption\n\`\`\`text\n${att.progress_excerpt}\n\`\`\``);
+      }
+      if (att.partial_messages) {
+        parts.push(`#### Partial Agent Notes / Messages Before Interruption\n${att.partial_messages}`);
+      }
+      return parts.join('\n\n');
+    });
+    sections.push(
+      `## Interrupted Partial Attempt(s) on Current Task "${currentTaskName || '(direct)'}"\n\n${attBlocks.join('\n\n---\n\n')}`
+    );
+  }
+
+  const gitLines = [`Working directory: ${cwd}`];
+  if (gitSnapshot?.is_git_repo) {
+    gitLines.push(`Branch: ${gitSnapshot.branch} @ ${gitSnapshot.head}`);
+    gitLines.push(`git status --short:\n${gitSnapshot.status_short || '(clean)'}`);
+    if (gitSnapshot.diff_stat) {
+      gitLines.push(`git diff --stat:\n${gitSnapshot.diff_stat}`);
+    }
+  } else {
+    gitLines.push('Git repository: false');
+  }
+  sections.push(`## Live Workspace Git Snapshot\n\n\`\`\`text\n${gitLines.join('\n')}\n\`\`\``);
+
+  if (originalPromptText) {
+    sections.push(
+      `## Upcoming Task Reference (FOR RELEVANCE FILTERING ONLY — DO NOT EXECUTE THIS TASK)\nTask: ${currentTaskName || '(direct)'}\n\n${smartExcerpt(originalPromptText, 2800, 0.7)}`
+    );
+  }
+
+  return smartExcerpt(sections.join('\n\n========================================\n\n'), 42000, 0.45);
+}
+
+function buildDeterministicFallbackCompaction({
+  runStoreDir,
+  prevRun,
+  interruptedAttempts,
+  cwd,
+  gitSnapshot,
+}) {
+  const { baselineCompacted, nodes } = walkRunLineage(runStoreDir, prevRun, 4);
+  const lines = ['### 1. Prior Context Summary (Deterministic Local Compaction)'];
+  if (baselineCompacted) {
+    lines.push('', smartExcerpt(baselineCompacted, 4000, 0.5));
+  }
+  for (const { run, dir } of nodes) {
+    const progressPath = run.paths?.progress || path.join(dir, 'progress.log');
+    const lastMsgPath = run.paths?.last_message || path.join(dir, 'last_message.txt');
+    const rawLastMsg =
+      run.last_message ||
+      (fs.existsSync(lastMsgPath) ? fs.readFileSync(lastMsgPath, 'utf8') : '');
+    lines.push(
+      '',
+      `- **Run \`${run.run_id}\`** (\`task=${run.task || '-'}\`, \`${run.backend}:${run.model}\`, \`ok=${run.ok}\`):`
+    );
+    if (run.error) lines.push(`  - Error: ${truncate(run.error, 300)}`);
+    const prog = extractHighSignalProgress(progressPath, 1500);
+    if (prog) lines.push(`  - Key trace:\n\`\`\`text\n${prog}\n\`\`\``);
+    if (rawLastMsg) lines.push(`  - Final report excerpt:\n${smartExcerpt(rawLastMsg, 2500, 0.45)}`);
+  }
+  if (Array.isArray(interruptedAttempts) && interruptedAttempts.length > 0) {
+    lines.push('', '### 2. Interrupted Partial Attempt(s) on Current Task');
+    for (const att of interruptedAttempts) {
+      lines.push(
+        `- Agent \`${att.agent}\` (\`${att.backend}:${att.model}\`) failed after ${(att.duration_ms / 1000).toFixed(1)}s: ${att.error || 'unknown error'}`
+      );
+      if (att.progress_excerpt) {
+        lines.push(`\`\`\`text\n${smartExcerpt(att.progress_excerpt, 2500, 0.35)}\n\`\`\``);
+      }
+      if (att.partial_messages) {
+        lines.push(smartExcerpt(att.partial_messages, 2000, 0.4));
+      }
+    }
+  }
+  lines.push('', '### 3. Live Workspace Git Snapshot');
+  if (gitSnapshot?.is_git_repo) {
+    lines.push(
+      `- CWD: \`${cwd}\` (\`${gitSnapshot.branch} @ ${gitSnapshot.head}\`)`,
+      '```text',
+      gitSnapshot.status_short || '(clean)',
+      ...(gitSnapshot.diff_stat ? ['---', gitSnapshot.diff_stat] : []),
+      '```'
+    );
+  } else {
+    lines.push(`- CWD: \`${cwd}\` (non-git directory)`);
+  }
+  return lines.join('\n');
+}
+
+function wrapPromptWithCompactedContext(compactedMarkdown, originalPromptText, reasonLabel) {
+  return [
+    `## Compacted Context Handoff (${reasonLabel})`,
+    '',
+    '> NOTE: Prior session context was compacted into this fresh session to avoid cold-cache token bloat or recover from an interrupted run.',
+    '> Always inspect current workspace files / `git status` / `git diff` before editing, as prior steps may have already modified files on disk.',
+    '',
+    compactedMarkdown.trim(),
+    '',
+    '---',
+    '',
+    '## Current Task Instructions',
+    '',
+    originalPromptText,
+  ].join('\n');
+}
+
+async function executeSingleBackendAttempt(ctx) {
+  try {
+    if (ctx.backend === 'codex') {
+      return await executeCodexBackend(ctx);
+    }
+    if (ctx.backend === 'agy') {
+      return await executeAgyBackend(ctx);
+    }
+    if (ctx.backend === 'claude') {
+      return await executeClaudeBackend(ctx);
+    }
+    return {
+      backend: ctx.backend,
+      model: ctx.effectiveCfg?.model || null,
+      effort: ctx.effectiveCfg?.effort || null,
+      sandbox: 'unknown',
+      endpoint: null,
+      session_id: ctx.sessionId || null,
+      exit_code: 1,
+      ok: false,
+      usage: null,
+      error: `Unsupported backend "${ctx.backend}". Expected "codex", "agy", or "claude".`,
+      last_message: '',
+      structured_report: null,
+      extraPaths: {},
+    };
+  } catch (err) {
+    return {
+      backend: ctx.backend,
+      model: ctx.flags?.model || ctx.effectiveCfg?.model || null,
+      effort: ctx.flags?.effort || ctx.effectiveCfg?.effort || null,
+      sandbox: ctx.effectiveCfg?.sandbox || 'unknown',
+      endpoint: null,
+      session_id: ctx.sessionId || null,
+      exit_code: 1,
+      ok: false,
+      usage: null,
+      error: err?.message || String(err),
+      last_message: '',
+      structured_report: null,
+      extraPaths: {},
+    };
+  }
+}
+
+async function runContextCompactor({
+  runStoreDir,
+  profilesConfig,
+  swarmId,
+  parentRunId,
+  runDir,
+  cwd,
+  prevRun,
+  interruptedAttempts,
+  gitSnapshot,
+  currentTaskName,
+  originalPromptText,
+}) {
+  const startedMs = Date.now();
+  const compactorTaskName = profilesConfig.compactorTask || DEFAULT_COMPACTOR_TASK;
+  const compactorTaskCfg = profilesConfig.tasks?.[compactorTaskName] || null;
+  const compactorAgentNames = resolveTaskAgentNames(compactorTaskCfg);
+
+  const sourceBundle = buildCompactionSourceBundle({
+    runStoreDir,
+    prevRun,
+    interruptedAttempts,
+    cwd,
+    gitSnapshot,
+    currentTaskName,
+    originalPromptText,
+  });
+
+  const compactorPrompt = [
+    'You are the Context Compactor for an automated multi-agent software engineering pipeline.',
+    'CRITICAL RULES:',
+    '1. Do NOT invoke any tools, shell commands, or file edits.',
+    '2. Summarize ONLY from the provided execution records and live Git snapshot below.',
+    '3. Do NOT execute the upcoming task yourself; produce a high-density Markdown handoff brief (target 500–1800 words) so a fresh session can continue seamlessly without re-auditing the whole repository.',
+    '4. Preserve exact file paths, line numbers, symbol/method signatures, protocol constants, error messages, and failed approaches verbatim.',
+    '',
+    'Output Markdown using these exact headings:',
+    '### 1. Mission & Frozen Constraints',
+    '### 2. Completed Work & Live Workspace State',
+    '### 3. Verified Technical Facts & Pitfalls to Avoid',
+    '### 4. Open Defects / Interrupted State & Immediate Next Steps',
+    '',
+    '========================================',
+    '',
+    sourceBundle,
+  ].join('\n');
+
+  const compactorBaseDir = path.join(runDir, 'compactor');
+  fs.mkdirSync(compactorBaseDir, { recursive: true });
+  fs.writeFileSync(path.join(compactorBaseDir, 'prompt.txt'), compactorPrompt, 'utf8');
+
+  const externalCandidates = [];
+  for (const name of compactorAgentNames) {
+    try {
+      const acfg = resolveAgentConfig(profilesConfig, name);
+      const merged = mergeAgentAndTask(acfg, compactorTaskCfg);
+      if (merged.backend && merged.backend !== 'antigravity') {
+        externalCandidates.push({ agentName: name, effectiveCfg: merged, backend: merged.backend });
+      } else {
+        console.log(
+          `[swarm-worker][compact] skipping native agent "${name}" in tasks.${compactorTaskName} (headless compactor requires codex, agy, or claude)`
+        );
+      }
+    } catch (err) {
+      console.log(`[swarm-worker][compact] skipping invalid compactor agent "${name}": ${err.message}`);
+    }
+  }
+
+  for (let i = 0; i < externalCandidates.length; i++) {
+    const cand = externalCandidates[i];
+    const subDir = path.join(compactorBaseDir, `attempt-${i + 1}-${cand.agentName}`);
+    fs.mkdirSync(subDir, { recursive: true });
+    const cEvents = path.join(subDir, 'events.jsonl');
+    const cProgress = path.join(subDir, 'progress.log');
+    const cStderr = path.join(subDir, 'stderr.log');
+    const cLastMsg = path.join(subDir, 'last_message.txt');
+
+    const safeCfg = {
+      ...cand.effectiveCfg,
+      sandbox: 'read-only',
+      dangerouslyBypass: false,
+      dangerouslySkipPermissions: cand.backend === 'agy',
+      disableMcp: true,
+      subagents: false,
+      noTools: cand.backend === 'claude',
+    };
+    const cFlags = {
+      sandbox: 'read-only',
+      'disable-mcp': true,
+      ...(cand.backend === 'codex' || cand.backend === 'claude' ? { ephemeral: true } : {}),
+    };
+    const cIdle = Number(safeCfg.idleTimeoutSec || 180);
+
+    console.log(
+      `[swarm-worker][compact] compacting context via task=${compactorTaskName} agent=${cand.agentName} [${cand.backend}:${safeCfg.model}]...`
+    );
+
+    writeRunningMarker(runDir, {
+      run_id: parentRunId,
+      swarm_id: swarmId || null,
+      task: `${currentTaskName || 'worker'} (compacting)`,
+      agent: cand.agentName,
+      backend: cand.backend,
+      model: safeCfg.model,
+      effort: safeCfg.effort || null,
+      cwd,
+      wrapper_pid: process.pid,
+      child_pid: null,
+      session_id: null,
+      started_at: new Date().toISOString(),
+      events_path: cEvents,
+      progress_path: cProgress,
+    });
+
+    let outcome;
+    try {
+      outcome = await executeSingleBackendAttempt({
+        backend: cand.backend,
+        mode: 'run',
+        flags: cFlags,
+        swarmId,
+        taskName: compactorTaskName,
+        agentName: cand.agentName,
+        effectiveCfg: safeCfg,
+        profilesConfig,
+        prevRun: null,
+        sessionId: null,
+        cwd,
+        promptText: compactorPrompt,
+        schemaPath: null,
+        runId: parentRunId,
+        runDir: subDir,
+        eventsPath: cEvents,
+        progressPath: cProgress,
+        stderrPath: cStderr,
+        lastMessagePath: cLastMsg,
+        idleTimeoutSec: cIdle,
+        startedAtIso: new Date().toISOString(),
+      });
+    } finally {
+      removeRunningMarker(subDir);
+    }
+
+    if (outcome.session_id) {
+      recordLedgerEntry({
+        profilesConfig,
+        swarmId,
+        runId: parentRunId,
+        backend: outcome.backend,
+        taskName: compactorTaskName,
+        agentName: cand.agentName,
+        model: outcome.model,
+        sessionId: outcome.session_id,
+        cwd,
+        status: outcome.ok ? 'done' : 'failed',
+      });
+    }
+
+    if (outcome.ok && typeof outcome.last_message === 'string' && outcome.last_message.trim().length >= 40) {
+      const text = outcome.last_message.trim();
+      const compactedPath = path.join(runDir, 'compacted_context.md');
+      fs.writeFileSync(compactedPath, text, 'utf8');
+      return {
+        text,
+        path: compactedPath,
+        method: 'llm',
+        task: compactorTaskName,
+        agent: cand.agentName,
+        backend: outcome.backend,
+        model: outcome.model,
+        duration_ms: Date.now() - startedMs,
+        usage: outcome.usage || null,
+      };
+    }
+
+    console.log(
+      `[swarm-worker][compact] compactor agent "${cand.agentName}" failed (${outcome.error || 'empty output'})${i + 1 < externalCandidates.length ? '; trying next compactor backup...' : ''}`
+    );
+  }
+
+  console.log('[swarm-worker][compact] falling back to deterministic local compaction summary.');
+  const fallbackText = buildDeterministicFallbackCompaction({
+    runStoreDir,
+    prevRun,
+    interruptedAttempts,
+    cwd,
+    gitSnapshot,
+  });
+  const compactedPath = path.join(runDir, 'compacted_context.md');
+  fs.writeFileSync(compactedPath, fallbackText, 'utf8');
+  return {
+    text: fallbackText,
+    path: compactedPath,
+    method: 'deterministic_fallback',
+    task: compactorTaskName,
+    agent: null,
+    backend: null,
+    model: null,
+    duration_ms: Date.now() - startedMs,
+    usage: null,
+  };
+}
+
+function decideAttemptContinuity({
+  requestedMode,
+  continuityPolicy,
+  ttlSec,
+  prevRun,
+  sessionId,
+  candidate,
+  flags,
+  currentTaskName,
+}) {
+  if (requestedMode === 'run') {
+    return { action: 'fresh', reason: 'explicit_run' };
+  }
+
+  // requestedMode === 'resume'
+  if (
+    continuityPolicy === 'fresh' &&
+    prevRun?.task &&
+    currentTaskName &&
+    prevRun.task !== currentTaskName
+  ) {
+    return {
+      action: 'fresh',
+      reason: `task_continuity_fresh (ignoring prior "${prevRun.task}" session)`,
+    };
+  }
+
+  const effectivePolicy = continuityPolicy === 'fresh' ? 'auto' : continuityPolicy;
+  const effectiveModel = flags.model || candidate.effectiveCfg.model;
+  const canNativeResume =
+    Boolean(sessionId) && (!prevRun?.backend || prevRun.backend === candidate.backend);
+
+  if (effectivePolicy === 'compact') {
+    if (prevRun) {
+      return { action: 'compact', reason: 'policy_compact' };
+    }
+    if (canNativeResume) {
+      return { action: 'native_resume', reason: 'compact_requested_without_run_dir' };
+    }
+    throw new Error('resume with continuity=compact requires --run <run_id>.');
+  }
+
+  if (effectivePolicy === 'resume') {
+    if (canNativeResume) {
+      return { action: 'native_resume', reason: 'policy_resume' };
+    }
+    if (prevRun) {
+      return {
+        action: 'compact',
+        reason: `cross_backend_handoff (${prevRun.backend} -> ${candidate.backend})`,
+      };
+    }
+    throw new Error(
+      `Cannot resume session "${sessionId}" on backend "${candidate.backend}" without --run <run_id>.`
+    );
+  }
+
+  // effectivePolicy === 'auto'
+  if (!prevRun) {
+    if (canNativeResume) {
+      return { action: 'native_resume', reason: 'raw_session_resume' };
+    }
+    throw new Error('resume requires --run <run_id> or a compatible --session <session_id>.');
+  }
+
+  const sameBackend = prevRun.backend === candidate.backend;
+  const sameModel = Boolean(prevRun.model && effectiveModel && prevRun.model === effectiveModel);
+  const finishedMs = prevRun.finished_at ? Date.parse(prevRun.finished_at) : NaN;
+  const ageSec = Number.isFinite(finishedMs) ? Math.max(0, (Date.now() - finishedMs) / 1000) : Infinity;
+  const cacheWarm = ageSec <= ttlSec;
+
+  if (canNativeResume && sameBackend && sameModel && cacheWarm) {
+    return {
+      action: 'native_resume',
+      reason: `warm_cache (${Math.round(ageSec)}s <= ${ttlSec}s, same CLI & model)`,
+    };
+  }
+
+  let reason;
+  if (!sameBackend) {
+    reason = `cross_backend (${prevRun.backend} -> ${candidate.backend})`;
+  } else if (!sameModel) {
+    reason = `cross_model (${prevRun.model} -> ${effectiveModel})`;
+  } else if (!canNativeResume) {
+    reason = 'missing_session_id';
+  } else {
+    reason = `cold_cache (${Math.round(ageSec)}s > ${ttlSec}s TTL)`;
+  }
+  return { action: 'compact', reason };
+}
+
+function archiveFailedAttemptFiles(runDir, attemptNumber, agentName, attemptSummary) {
+  const safeAgent = String(agentName || 'agent').replace(/[^a-zA-Z0-9_-]/g, '');
+  const archiveDir = path.join(runDir, `attempt-${attemptNumber}-${safeAgent}`);
+  fs.mkdirSync(archiveDir, { recursive: true });
+  for (const fname of ['events.jsonl', 'progress.log', 'stderr.log', 'last_message.txt', 'agy-settings.json']) {
+    const src = path.join(runDir, fname);
+    if (fs.existsSync(src)) {
+      fs.renameSync(src, path.join(archiveDir, fname));
+    }
+  }
+  fs.writeFileSync(path.join(archiveDir, 'attempt.json'), JSON.stringify(attemptSummary, null, 2), 'utf8');
+  return archiveDir;
+}
+
 async function executeWorker({ mode, flags, profilesConfig }) {
   const runStoreDir = expandHome(profilesConfig.runStoreDir || '~/.gemini/hybrid-swarm/runs');
   fs.mkdirSync(runStoreDir, { recursive: true });
@@ -1988,23 +2736,26 @@ async function executeWorker({ mode, flags, profilesConfig }) {
       prevRun = loadPreviousRun(runStoreDir, flags.run);
       if (!sessionId) sessionId = prevRun.session_id;
     }
-    if (!sessionId) {
+    if (!prevRun && !sessionId) {
       throw new Error('resume requires --run <run_id> or --session <session_id>.');
     }
   }
 
-  const { taskName, agentName, effectiveCfg, backend } = resolveExecutionTarget({
+  const { taskName, taskCfg, candidates } = resolveExecutionPlan({
     flags,
     profilesConfig,
     prevRun,
   });
+
+  const continuityPolicy = resolveContinuityPolicy(flags, taskCfg, profilesConfig);
+  const compactTtlSec = resolveCompactTtlSec(flags, taskCfg, profilesConfig);
 
   const cwd = path.resolve(expandHome(flags.cwd || prevRun?.cwd || process.cwd()));
   if (!fs.existsSync(cwd)) {
     throw new Error(`Working directory does not exist: ${cwd}`);
   }
 
-  const promptText = await readPrompt(flags);
+  const originalPromptText = await readPrompt(flags);
   const schemaPath = flags.schema
     ? path.resolve(expandHome(flags.schema))
     : flags.structured
@@ -2016,54 +2767,219 @@ async function executeWorker({ mode, flags, profilesConfig }) {
   }
 
   const swarmId = validateSwarmId(flags['swarm-id'] || prevRun?.swarm_id || null);
-  const idleTimeoutSec = resolveIdleTimeoutSec(flags, effectiveCfg, profilesConfig);
-  const runId = makeRunId(taskName || agentName);
+  const runId = makeRunId(taskName || candidates[0].agentName);
   const runDir = resolveRunDir(runStoreDir, runId);
   fs.mkdirSync(runDir, { recursive: true });
 
   const promptFilePath = path.join(runDir, 'prompt.txt');
+  const effectivePromptFilePath = path.join(runDir, 'effective_prompt.txt');
   const eventsPath = path.join(runDir, 'events.jsonl');
   const progressPath = path.join(runDir, 'progress.log');
   const stderrPath = path.join(runDir, 'stderr.log');
   const lastMessagePath = path.join(runDir, 'last_message.txt');
   const resultPath = path.join(runDir, 'result.json');
 
-  fs.writeFileSync(promptFilePath, promptText, 'utf8');
+  // Always save the pure original task prompt so future lineage compactions never re-nest handoffs.
+  fs.writeFileSync(promptFilePath, originalPromptText, 'utf8');
 
   const startedAt = new Date();
-  const commonCtx = {
-    mode,
-    flags,
-    swarmId,
-    taskName,
-    agentName,
-    effectiveCfg,
-    profilesConfig,
-    prevRun,
-    sessionId,
-    cwd,
-    promptText,
-    schemaPath,
-    runId,
-    runDir,
-    eventsPath,
-    progressPath,
-    stderrPath,
-    lastMessagePath,
-    idleTimeoutSec,
-    startedAtIso: startedAt.toISOString(),
-  };
+  let gitBeforeAttempt = collectGitEvidence(cwd);
+  const attempts = [];
+  const interruptedAttempts = [];
+  let activeCompactorMeta = null;
+  let finalContinuityMode = mode === 'run' ? 'fresh' : 'resume';
+  let finalContinuityReason = 'explicit_run';
+  let chosenCandidate = candidates[0];
+  let outcome = null;
 
-  let outcome;
   try {
-    if (backend === 'codex') {
-      outcome = await executeCodexBackend(commonCtx);
-    } else if (backend === 'agy') {
-      outcome = await executeAgyBackend(commonCtx);
-    } else if (backend === 'claude') {
-      outcome = await executeClaudeBackend(commonCtx);
-    } else {
-      throw new Error(`Unsupported backend "${backend}". Expected "codex", "agy", or "claude".`);
+    for (let idx = 0; idx < candidates.length; idx++) {
+      const candidate = candidates[idx];
+      chosenCandidate = candidate;
+      const idleTimeoutSec = resolveIdleTimeoutSec(flags, candidate.effectiveCfg, profilesConfig);
+
+      let attemptMode = 'run';
+      let attemptSessionId = null;
+      let attemptPromptText = originalPromptText;
+
+      if (interruptedAttempts.length > 0 && activeCompactorMeta) {
+        // Mid-run failover after partial progress: always start fresh with compacted handoff.
+        attemptMode = 'run';
+        attemptSessionId = null;
+        finalContinuityMode = 'compact';
+        finalContinuityReason = `mid_run_failover_from_${interruptedAttempts[interruptedAttempts.length - 1].agent}`;
+        attemptPromptText = wrapPromptWithCompactedContext(
+          activeCompactorMeta.text,
+          originalPromptText,
+          `Mid-Run Failover Recovery -> ${candidate.agentName}`
+        );
+      } else {
+        const decision = decideAttemptContinuity({
+          requestedMode: mode,
+          continuityPolicy,
+          ttlSec: compactTtlSec,
+          prevRun,
+          sessionId,
+          candidate,
+          flags,
+          currentTaskName: taskName,
+        });
+        finalContinuityReason = decision.reason;
+
+        if (decision.action === 'native_resume') {
+          attemptMode = 'resume';
+          attemptSessionId = sessionId;
+          finalContinuityMode = 'resume';
+          console.log(`[swarm-worker][continuity] mode=resume reason="${decision.reason}"`);
+        } else if (decision.action === 'compact') {
+          attemptMode = 'run';
+          attemptSessionId = null;
+          finalContinuityMode = 'compact';
+          console.log(`[swarm-worker][continuity] mode=compact reason="${decision.reason}"`);
+          if (!activeCompactorMeta) {
+            activeCompactorMeta = await runContextCompactor({
+              runStoreDir,
+              profilesConfig,
+              swarmId,
+              parentRunId: runId,
+              runDir,
+              cwd,
+              prevRun,
+              interruptedAttempts: [],
+              gitSnapshot: gitBeforeAttempt,
+              currentTaskName: taskName,
+              originalPromptText,
+            });
+          }
+          attemptPromptText = wrapPromptWithCompactedContext(
+            activeCompactorMeta.text,
+            originalPromptText,
+            `Continuity=${continuityPolicy} (${decision.reason})`
+          );
+        } else {
+          attemptMode = 'run';
+          attemptSessionId = null;
+          finalContinuityMode = 'fresh';
+          if (mode === 'resume') {
+            console.log(`[swarm-worker][continuity] mode=fresh reason="${decision.reason}"`);
+          }
+        }
+      }
+
+      if (attemptPromptText !== originalPromptText) {
+        fs.writeFileSync(effectivePromptFilePath, attemptPromptText, 'utf8');
+      }
+
+      const attemptStartedMs = Date.now();
+      outcome = await executeSingleBackendAttempt({
+        backend: candidate.backend,
+        mode: attemptMode,
+        flags,
+        swarmId,
+        taskName,
+        agentName: candidate.agentName,
+        effectiveCfg: candidate.effectiveCfg,
+        profilesConfig,
+        prevRun: attemptMode === 'resume' ? prevRun : null,
+        sessionId: attemptSessionId,
+        cwd,
+        promptText: attemptPromptText,
+        schemaPath,
+        runId,
+        runDir,
+        eventsPath,
+        progressPath,
+        stderrPath,
+        lastMessagePath,
+        idleTimeoutSec,
+        startedAtIso: new Date(attemptStartedMs).toISOString(),
+      });
+      const attemptDurationMs = Date.now() - attemptStartedMs;
+
+      if (outcome.session_id) {
+        recordLedgerEntry({
+          profilesConfig,
+          swarmId,
+          runId,
+          backend: outcome.backend,
+          taskName,
+          agentName: candidate.agentName,
+          model: outcome.model,
+          sessionId: outcome.session_id,
+          cwd,
+          status: outcome.ok ? 'done' : 'failed',
+        });
+      }
+
+      const attemptSummary = {
+        attempt: idx + 1,
+        agent: candidate.agentName,
+        backend: outcome.backend,
+        model: outcome.model,
+        mode: attemptMode,
+        session_id: outcome.session_id || null,
+        ok: outcome.ok,
+        exit_code: outcome.exit_code,
+        duration_ms: attemptDurationMs,
+        error: outcome.error || null,
+      };
+      attempts.push(attemptSummary);
+
+      if (outcome.ok || idx + 1 >= candidates.length) {
+        break;
+      }
+
+      const nextCandidate = candidates[idx + 1];
+      const gitAfterAttempt = collectGitEvidence(cwd);
+      const partialMsgs =
+        outcome.last_message || extractPartialMessagesFromEvents(eventsPath, candidate.backend, 5000);
+      const progressExcerpt = extractHighSignalProgress(progressPath, 6000);
+      const hadProgress = hasMeaningfulAttemptProgress({
+        outcome,
+        progressPath,
+        gitBefore: gitBeforeAttempt,
+        gitAfter: gitAfterAttempt,
+      });
+
+      const archiveDir = archiveFailedAttemptFiles(runDir, idx + 1, candidate.agentName, {
+        ...attemptSummary,
+        had_partial_progress: hadProgress,
+      });
+      attemptSummary.archive_dir = archiveDir;
+      gitBeforeAttempt = gitAfterAttempt;
+
+      if (hadProgress) {
+        console.log(
+          `[swarm-worker][failover] agent "${candidate.agentName}" failed mid-run after ${(attemptDurationMs / 1000).toFixed(1)}s (${truncate(outcome.error || 'unknown error', 160)}); compacting partial context before switching to "${nextCandidate.agentName}"...`
+        );
+        interruptedAttempts.push({
+          agent: candidate.agentName,
+          backend: outcome.backend,
+          model: outcome.model,
+          duration_ms: attemptDurationMs,
+          exit_code: outcome.exit_code,
+          error: outcome.error,
+          progress_excerpt: progressExcerpt,
+          partial_messages: partialMsgs,
+        });
+        activeCompactorMeta = await runContextCompactor({
+          runStoreDir,
+          profilesConfig,
+          swarmId,
+          parentRunId: runId,
+          runDir,
+          cwd,
+          prevRun,
+          interruptedAttempts,
+          gitSnapshot: gitAfterAttempt,
+          currentTaskName: taskName,
+          originalPromptText,
+        });
+      } else {
+        console.log(
+          `[swarm-worker][failover] agent "${candidate.agentName}" failed at startup (${truncate(outcome.error || 'unknown error', 160)}); switching immediately to backup agent "${nextCandidate.agentName}"...`
+        );
+      }
     }
   } finally {
     removeRunningMarker(runDir);
@@ -2071,6 +2987,7 @@ async function executeWorker({ mode, flags, profilesConfig }) {
 
   const finishedAt = new Date();
   const git = collectGitEvidence(cwd);
+  const finalIdleTimeoutSec = resolveIdleTimeoutSec(flags, chosenCandidate.effectiveCfg, profilesConfig);
 
   const ledgerEntryPath = recordLedgerEntry({
     profilesConfig,
@@ -2078,7 +2995,7 @@ async function executeWorker({ mode, flags, profilesConfig }) {
     runId,
     backend: outcome.backend,
     taskName,
-    agentName,
+    agentName: chosenCandidate.agentName,
     model: outcome.model,
     sessionId: outcome.session_id,
     cwd,
@@ -2087,18 +3004,37 @@ async function executeWorker({ mode, flags, profilesConfig }) {
 
   const result = {
     run_id: runId,
-    parent_run_id: prevRun?.run_id || null,
+    parent_run_id:
+      finalContinuityMode === 'fresh' && mode === 'resume' ? null : prevRun?.run_id || null,
+    compacted_from_run_id: finalContinuityMode === 'compact' ? prevRun?.run_id || null : null,
     swarm_id: swarmId,
     task: taskName,
-    agent: agentName,
+    agent: chosenCandidate.agentName,
+    configured_agents: candidates.map((c) => c.agentName),
+    failover_used: attempts.length > 1,
+    attempts,
     backend: outcome.backend,
     mode,
+    continuity_policy: continuityPolicy,
+    continuity_mode: finalContinuityMode,
+    continuity_reason: finalContinuityReason,
+    compactor: activeCompactorMeta
+      ? {
+          method: activeCompactorMeta.method,
+          task: activeCompactorMeta.task,
+          agent: activeCompactorMeta.agent,
+          backend: activeCompactorMeta.backend,
+          model: activeCompactorMeta.model,
+          duration_ms: activeCompactorMeta.duration_ms,
+          usage: activeCompactorMeta.usage,
+        }
+      : null,
     tag: flags.tag || prevRun?.tag || null,
     model: outcome.model,
     effort: outcome.effort,
     sandbox: outcome.sandbox,
     endpoint: outcome.endpoint || null,
-    idle_timeout_sec: idleTimeoutSec,
+    idle_timeout_sec: finalIdleTimeoutSec,
     cwd,
     session_id: outcome.session_id,
     exit_code: outcome.exit_code,
@@ -2114,6 +3050,8 @@ async function executeWorker({ mode, flags, profilesConfig }) {
     paths: {
       run_dir: runDir,
       prompt: promptFilePath,
+      ...(fs.existsSync(effectivePromptFilePath) ? { effective_prompt: effectivePromptFilePath } : {}),
+      ...(activeCompactorMeta?.path ? { compacted_context: activeCompactorMeta.path } : {}),
       events: eventsPath,
       progress: progressPath,
       stderr: stderrPath,
@@ -2136,7 +3074,12 @@ async function executeWorker({ mode, flags, profilesConfig }) {
       console.log(`swarm_id:    ${result.swarm_id}`);
     }
     console.log(`session_id:  ${result.session_id || '(none)'}`);
-    console.log(`task/agent:  ${result.task || '(direct)'} -> ${result.agent} [backend=${result.backend}, model=${result.model}${result.effort ? `, effort=${result.effort}` : ''}]`);
+    console.log(
+      `task/agent:  ${result.task || '(direct)'} -> ${result.agent}${result.failover_used ? ` (failover from [${result.configured_agents.join(' -> ')}])` : ''} [backend=${result.backend}, model=${result.model}${result.effort ? `, effort=${result.effort}` : ''}]`
+    );
+    console.log(
+      `continuity:  ${result.continuity_mode} (policy=${result.continuity_policy}, reason=${result.continuity_reason})`
+    );
     console.log(`sandbox:     ${result.sandbox}`);
     if (result.endpoint) {
       console.log(`endpoint:    ${result.endpoint}`);
@@ -2165,10 +3108,20 @@ async function executeWorker({ mode, flags, profilesConfig }) {
   process.exit(result.ok ? 0 : result.exit_code || 1);
 }
 
+function formatContinuitySummary(profilesConfig) {
+  const mode = profilesConfig.contextContinuity || 'auto';
+  const ttl = profilesConfig.compactCacheTtlSec ?? DEFAULT_COMPACT_TTL_SEC;
+  const compTask = profilesConfig.compactorTask || DEFAULT_COMPACTOR_TASK;
+  const compAgents = resolveTaskAgentNames(profilesConfig.tasks?.[compTask]);
+  const compDisplay = compAgents.length > 0 ? `${compTask} -> [${compAgents.join(' -> ')}]` : '(unconfigured; local fallback)';
+  return `${mode} (TTL=${ttl}s, compactor=${compDisplay})`;
+}
+
 function cmdProfiles(profilesPath, profilesConfig) {
   console.log(`Profiles file:    ${profilesPath}`);
   console.log(`Run store dir:    ${expandHome(profilesConfig.runStoreDir || '~/.gemini/hybrid-swarm/runs')}`);
   console.log(`Default idle sec: ${profilesConfig.defaultIdleTimeoutSec ?? 600}`);
+  console.log(`Context cont.:    ${formatContinuitySummary(profilesConfig)}`);
   console.log('');
   console.log('Agents (Model Pool):');
   for (const [name, rawCfg] of Object.entries(profilesConfig.agents || {})) {
@@ -2218,8 +3171,8 @@ function escapeMdCell(str) {
 
 function renderRoutingTableMarkdown(profilesConfig) {
   const rows = [
-    '| Phase | Task (`--task`) | Profile | Agent (CLI) | LLM (Model) | Sandbox / Cadence | Responsibility |',
-    '| :--- | :--- | :--- | :--- | :--- | :--- | :--- |',
+    '| Phase | Task (`--task`) | Profile(s) | Agent (CLI) | LLM (Model) | Continuity | Sandbox / Cadence | Responsibility |',
+    '| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |',
   ];
 
   const phaseTitles = {
@@ -2230,32 +3183,57 @@ function renderRoutingTableMarkdown(profilesConfig) {
     ops: 'Ops',
   };
 
+  const defaultCont = String(profilesConfig.contextContinuity || 'auto').toLowerCase();
+  const compTaskName = profilesConfig.compactorTask || DEFAULT_COMPACTOR_TASK;
+
   for (const [taskName, tcfg] of Object.entries(profilesConfig.tasks || {})) {
-    let acfg = {};
-    try {
-      acfg = resolveAgentConfig(profilesConfig, tcfg.agent);
-    } catch {
-      acfg = { backend: 'MISSING_AGENT', model: '?' };
-    }
-    const merged = mergeAgentAndTask(acfg, tcfg);
+    const agentNames = resolveTaskAgentNames(tcfg);
+    const resolvedList =
+      agentNames.length > 0
+        ? agentNames.map((name) => {
+            try {
+              const acfg = resolveAgentConfig(profilesConfig, name);
+              return { name, merged: mergeAgentAndTask(acfg, tcfg) };
+            } catch {
+              return { name, merged: { backend: 'MISSING_AGENT', model: '?' } };
+            }
+          })
+        : [{ name: '(none)', merged: { backend: 'MISSING_AGENT', model: '?' } }];
+
+    const primary = resolvedList[0].merged;
     const phase = phaseTitles[tcfg.phase] || tcfg.phase || 'Other';
-    const agentCli = formatAgentCliDisplay(merged.backend);
-    const model = merged.model || '?';
-    const effort = merged.effort ? ` (\`${merged.effort}\`)` : '';
-    const llmDisplay = `\`${model}\`${effort}`;
+    const profilesDisplay = resolvedList.map((r) => `\`${escapeMdCell(r.name)}\``).join(' → ');
+
+    const cliLabels = resolvedList.map((r) => formatAgentCliDisplay(r.merged.backend));
+    const uniqueClis = [...new Set(cliLabels)];
+    const agentCliDisplay = uniqueClis.length === 1 ? uniqueClis[0] : cliLabels.join(' → ');
+
+    const llmDisplay = resolvedList
+      .map((r) => {
+        const model = r.merged.model || '?';
+        const effort = r.merged.effort ? ` (\`${r.merged.effort}\`)` : '';
+        return `\`${escapeMdCell(model)}\`${effort}`;
+      })
+      .join(' → ');
+
+    let contDisplay = '-';
+    if (primary.backend !== 'antigravity' && taskName !== compTaskName) {
+      const cMode = String(tcfg.continuity || defaultCont).toLowerCase();
+      contDisplay = `\`${escapeMdCell(cMode)}\``;
+    }
 
     let modeDisplay = 'Native';
-    if (merged.backend === 'antigravity') {
+    if (primary.backend === 'antigravity') {
       modeDisplay = tcfg.intervalSec ? `Every \`${tcfg.intervalSec}s\`` : 'Native';
-    } else if (merged.backend === 'codex' || merged.backend === 'claude') {
-      const sb = merged.sandbox || 'workspace-write';
+    } else if (primary.backend === 'codex' || primary.backend === 'claude') {
+      const sb = primary.sandbox || 'workspace-write';
       modeDisplay = `\`${sb}\``;
-    } else if (merged.backend === 'agy') {
+    } else if (primary.backend === 'agy') {
       modeDisplay = 'Headless (`stream-json`)';
     }
 
     rows.push(
-      `| **${escapeMdCell(phase)}** | \`${escapeMdCell(taskName)}\` | \`${escapeMdCell(tcfg.agent)}\` | ${agentCli} | ${llmDisplay} | ${modeDisplay} | ${escapeMdCell(tcfg.description || '')} |`
+      `| **${escapeMdCell(phase)}** | \`${escapeMdCell(taskName)}\` | ${profilesDisplay} | ${agentCliDisplay} | ${llmDisplay} | ${contDisplay} | ${modeDisplay} | ${escapeMdCell(tcfg.description || '')} |`
     );
   }
 
@@ -2263,7 +3241,8 @@ function renderRoutingTableMarkdown(profilesConfig) {
 }
 
 function cmdTasks(profilesPath, profilesConfig) {
-  console.log(`Profiles file: ${profilesPath}`);
+  console.log(`Profiles file:      ${profilesPath}`);
+  console.log(`Context continuity: ${formatContinuitySummary(profilesConfig)}`);
   console.log('');
   console.log(renderRoutingTableMarkdown(profilesConfig));
   const aliases = profilesConfig.roleAliases || {};
@@ -2653,33 +3632,47 @@ function cmdDoctor(profilesPath, profilesConfig) {
   const agyBin = profilesConfig.binaries?.agy || 'agy';
   const claudeBin = profilesConfig.binaries?.claude || 'claude';
 
-  const usedAgents = new Set();
-  const usedBackends = new Set();
+  const primaryAgents = new Set();
+  const backupAgents = new Set();
+  const primaryBackends = new Set();
+  const backupBackends = new Set();
+
   for (const tcfg of Object.values(profilesConfig.tasks || {})) {
-    if (!tcfg?.agent) continue;
-    usedAgents.add(tcfg.agent);
-    try {
-      const acfg = resolveAgentConfig(profilesConfig, tcfg.agent);
-      if (acfg.backend) usedBackends.add(acfg.backend);
-    } catch {
-      // reported below in agents/tasks validation
-    }
+    const names = resolveTaskAgentNames(tcfg);
+    names.forEach((name, idx) => {
+      if (idx === 0) primaryAgents.add(name);
+      else backupAgents.add(name);
+      try {
+        const acfg = resolveAgentConfig(profilesConfig, name);
+        if (acfg.backend) {
+          if (idx === 0) primaryBackends.add(acfg.backend);
+          else backupBackends.add(acfg.backend);
+        }
+      } catch {
+        // reported below
+      }
+    });
   }
 
   const probeBinary = (bin, label, backendKey, prefix = '') => {
     const target = resolveSpawnTarget(bin, ['--version']);
     const res = spawnSync(target.command, target.args, { encoding: 'utf8', windowsHide: true });
     const ok = !res.error && res.status === 0;
-    const required = usedBackends.has(backendKey);
+    const isPrimary = primaryBackends.has(backendKey);
+    const isBackup = backupBackends.has(backendKey);
     if (ok) {
       console.log(`${label.padEnd(16)}${bin} (${prefix}${res.stdout.trim()})`);
       return true;
     }
-    if (required) {
+    if (isPrimary) {
       console.log(
         `${label.padEnd(16)}${bin} (MISSING [REQUIRED by active tasks]: ${res.error?.message || res.stderr.trim()})`
       );
       return false;
+    }
+    if (isBackup) {
+      console.log(`${label.padEnd(16)}${bin} (WARNING — backup agent CLI not installed)`);
+      return true;
     }
     console.log(`${label.padEnd(16)}${bin} (OPTIONAL — not installed; unused by active tasks)`);
     return true;
@@ -2691,6 +3684,7 @@ function cmdDoctor(profilesPath, profilesConfig) {
 
   console.log(`node_version:   ${process.version}`);
   console.log(`profiles_file:  ${profilesPath}`);
+  console.log(`continuity:     ${formatContinuitySummary(profilesConfig)}`);
 
   const runStoreDir = expandHome(profilesConfig.runStoreDir || '~/.gemini/hybrid-swarm/runs');
   fs.mkdirSync(runStoreDir, { recursive: true });
@@ -2720,7 +3714,8 @@ function cmdDoctor(profilesPath, profilesConfig) {
       continue;
     }
     const extNote = rawCfg.extends ? ` (extends ${rawCfg.extends})` : '';
-    const isActive = usedAgents.has(name);
+    const isPrimary = primaryAgents.has(name);
+    const isBackupOnly = !isPrimary && backupAgents.has(name);
     if (cfg.backend === 'antigravity') {
       console.log(`  - ${name} [antigravity]${extNote}: llm=${cfg.model} -> OK (native)`);
     } else if (cfg.backend === 'codex') {
@@ -2729,24 +3724,28 @@ function cmdDoctor(profilesPath, profilesConfig) {
         found === true
           ? 'OK (in models_cache)'
           : found === false
-            ? isActive
+            ? isPrimary
               ? 'WARNING (not in ~/.codex/models_cache.json)'
-              : 'OPTIONAL_WARNING (not in models_cache; unused by active tasks)'
+              : isBackupOnly
+                ? 'BACKUP_WARNING (not in models_cache)'
+                : 'OPTIONAL_WARNING (not in models_cache; unused by active tasks)'
             : 'unchecked';
-      if (found === false && isActive) healthy = false;
+      if (found === false && isPrimary) healthy = false;
       console.log(`  - ${name} [codex]${extNote}: llm=${cfg.model} effort=${cfg.effort} -> ${status}`);
     } else if (cfg.backend === 'agy') {
       const k = resolveAgyApiKey({}, cfg);
       const u = resolveAgyBaseUrl({}, cfg);
       const keyStatus = k
         ? `OK (${maskSecret(k.value)} via ${k.source})`
-        : isActive
+        : isPrimary
           ? `ACTION_REQUIRED (fill agents.${name}.apiKey in profiles.json or set SWARM_AGY_API_KEY)`
-          : `OPTIONAL_UNSET (unused by active tasks)`;
+          : isBackupOnly
+            ? `BACKUP_UNSET (fill agents.${name}.apiKey if using as backup)`
+            : `OPTIONAL_UNSET (unused by active tasks)`;
       const urlStatus = u.value
         ? `${u.value} (via ${u.source})`
         : 'default Gemini API (fill agents.' + name + '.baseUrl in profiles.json if using 3rd-party proxy)';
-      if (!k && isActive) healthy = false;
+      if (!k && isPrimary) healthy = false;
       console.log(`  - ${name} [agy]${extNote}: llm=${cfg.model} key=${keyStatus} endpoint=${urlStatus}`);
     } else if (cfg.backend === 'claude') {
       const auth = resolveClaudeAuth({}, cfg);
@@ -2754,12 +3753,12 @@ function cmdDoctor(profilesPath, profilesConfig) {
       const authStatus = auth
         ? `OK (${maskSecret(auth.value)} via ${auth.source})`
         : cfg.requireApiKey
-          ? isActive
+          ? isPrimary
             ? `ACTION_REQUIRED (fill agents.${name}.apiKey in profiles.json or set SWARM_CLAUDE_API_KEY)`
             : `OPTIONAL_UNSET (unused by active tasks)`
           : 'OK (native Claude login)';
       const urlStatus = u.value ? `${u.value} (via ${u.source})` : 'default Anthropic API';
-      if (cfg.requireApiKey && !auth && isActive) healthy = false;
+      if (cfg.requireApiKey && !auth && isPrimary) healthy = false;
       console.log(
         `  - ${name} [claude]${extNote}: llm=${cfg.model}${cfg.effort ? ` effort=${cfg.effort}` : ''} auth=${authStatus} endpoint=${urlStatus}`
       );
@@ -2772,12 +3771,74 @@ function cmdDoctor(profilesPath, profilesConfig) {
   console.log('');
   console.log('tasks validation:');
   let taskErrors = 0;
+
+  const globalCont = profilesConfig.contextContinuity;
+  if (globalCont !== undefined && !VALID_CONTINUITY_MODES.has(String(globalCont).toLowerCase())) {
+    console.log(
+      `  - ERROR: invalid top-level contextContinuity "${globalCont}" (expected auto|compact|resume|fresh)`
+    );
+    taskErrors++;
+  }
+
+  const compTaskName = profilesConfig.compactorTask || DEFAULT_COMPACTOR_TASK;
+  let usesCompaction = ['auto', 'compact'].includes(String(globalCont || 'auto').toLowerCase());
+
   for (const [taskName, tcfg] of Object.entries(profilesConfig.tasks || {})) {
-    if (!profilesConfig.agents?.[tcfg.agent]) {
-      console.log(`  - ERROR: task "${taskName}" references missing agent "${tcfg.agent}"`);
+    const names = resolveTaskAgentNames(tcfg);
+    if (names.length === 0) {
+      console.log(`  - ERROR: task "${taskName}" has empty or missing "agents" array`);
+      taskErrors++;
+      continue;
+    }
+    const backends = [];
+    for (const agentName of names) {
+      if (!profilesConfig.agents?.[agentName]) {
+        console.log(`  - ERROR: task "${taskName}" references missing agent "${agentName}"`);
+        taskErrors++;
+      } else {
+        try {
+          backends.push(resolveAgentConfig(profilesConfig, agentName).backend);
+        } catch {
+          // already reported above
+        }
+      }
+    }
+    if (names.length > 1 && backends.includes('antigravity')) {
+      console.log(
+        `  - ERROR: task "${taskName}" mixes native antigravity agent inside multi-agent failover array [${names.join(', ')}]`
+      );
+      taskErrors++;
+    }
+    if (tcfg.continuity !== undefined) {
+      const tc = String(tcfg.continuity).toLowerCase();
+      if (!VALID_CONTINUITY_MODES.has(tc)) {
+        console.log(
+          `  - ERROR: task "${taskName}" has invalid continuity "${tcfg.continuity}" (expected auto|compact|resume|fresh)`
+        );
+        taskErrors++;
+      }
+      if (tc === 'auto' || tc === 'compact') usesCompaction = true;
+    }
+  }
+
+  if (usesCompaction && profilesConfig.tasks?.[compTaskName]) {
+    const compNames = resolveTaskAgentNames(profilesConfig.tasks[compTaskName]);
+    const externalComp = compNames.filter((n) => {
+      try {
+        const b = resolveAgentConfig(profilesConfig, n).backend;
+        return b && b !== 'antigravity';
+      } catch {
+        return false;
+      }
+    });
+    if (externalComp.length === 0) {
+      console.log(
+        `  - ERROR: compactor task "${compTaskName}" must include at least one external CLI agent (codex, agy, or claude)`
+      );
       taskErrors++;
     }
   }
+
   for (const [alias, target] of Object.entries(profilesConfig.roleAliases || {})) {
     if (!profilesConfig.tasks?.[target]) {
       console.log(`  - ERROR: roleAlias "${alias}" references missing task "${target}"`);
@@ -2807,10 +3868,14 @@ function printHelp() {
   node swarm-worker.mjs list [--limit 10]
 
 Common options:
-  --task <task_name>                    Task from profiles.json (plan_review, implement, test_regression, fix_test_failure, fix_review_defect)
+  --task <task_name>                    Task from profiles.json (routes via tasks.<task>.agents failover list)
   --swarm-id <id>                       Swarm ledger ID to group & later cleanup only this task's CLI sessions
+  --continuity <auto|compact|resume|fresh>
+                                        Override session continuity mode on resume (default: profiles.json contextContinuity or auto)
+  --compact-ttl <sec>                   Warm prompt-cache TTL in seconds for continuity=auto (default: 300)
   --role <coder|tester|fixer|reviewer>  Legacy alias mapped via roleAliases in profiles.json
-  --agent <agent_name>                  Override target agent from profiles.json (astra, sol, agy_tester, claude_sonnet)
+  --agent <agent_name>                  Select specific agent (must be in tasks.<task>.agents unless --allow-agent-override)
+  --allow-agent-override                Allow manual CLI debugging with an --agent not listed in tasks.<task>.agents
   --backend <codex|agy|claude>          Override backend
   --cwd <dir>                           Working directory (default: current directory)
   --prompt-file <path>                  UTF-8 prompt file (recommended on Windows)

@@ -2,6 +2,8 @@
   "runStoreDir": "~/.gemini/hybrid-swarm/runs",
   "ledgerStoreDir": "~/.gemini/hybrid-swarm/ledgers",
   "defaultIdleTimeoutSec": 600,
+  "contextContinuity": "auto",
+  "compactCacheTtlSec": 300,
   "binaries": {
     "codex": "codex",
     "agy": "agy",
@@ -64,61 +66,71 @@
   },
   "tasks": {
     "design_plan": {
-      "agent": "neon",
+      "agents": ["neon"],
       "phase": "design",
       "description": "Overall & detailed design plan authoring"
     },
     "plan_review": {
-      "agent": "astra",
+      "agents": ["astra"],
       "phase": "design",
       "sandbox": "read-only",
-      "description": "Read-only plan review (never modifies repository files)"
+      "description": "Read-only plan, code, and feasibility review (never modifies repo files)"
     },
     "plan_refine": {
-      "agent": "neon",
+      "agents": ["neon"],
       "phase": "design",
       "description": "Plan refinement incorporating review feedback"
     },
     "test_design": {
-      "agent": "neon",
+      "agents": ["neon"],
       "phase": "design",
-      "description": "Test strategy, test matrix, and regression scope authoring"
+      "continuity": "fresh",
+      "sandbox": "read-only",
+      "description": "Fast, minimal change-scoped test checklist from frozen plan (no re-review)"
     },
     "implement": {
-      "agent": "astra",
+      "agents": ["astra", "sol"],
       "phase": "dev",
       "sandbox": "workspace-write",
-      "description": "Primary code implementation"
+      "description": "Primary production code implementation"
     },
     "test_regression": {
-      "agent": "agy_tester",
+      "agents": ["agy_tester"],
       "phase": "verify",
-      "description": "Test execution, edge-case authoring, and regression verification"
+      "description": "Targeted test authoring & execution per minimal test design"
     },
     "bug_triage": {
-      "agent": "neon",
+      "agents": ["neon"],
       "phase": "verify",
+      "sandbox": "read-only",
       "description": "Deep root-cause bug investigation and triage"
     },
     "fix_test_failure": {
-      "agent": "sol",
+      "agents": ["sol"],
       "phase": "dev",
       "sandbox": "workspace-write",
-      "description": "Fix failing tests (seamlessly resumes prior same-CLI session)"
+      "description": "Fix failing tests (warm-cache resume or compacted fresh handoff)"
     },
     "code_review": {
-      "agent": "neon",
+      "agents": ["neon"],
       "phase": "review",
+      "sandbox": "read-only",
       "description": "Independent Code Review (initial & final gate)"
     },
     "fix_review_defect": {
-      "agent": "sol",
+      "agents": ["sol"],
       "phase": "review",
       "sandbox": "workspace-write",
-      "description": "Targeted fixes for Code Review findings (resumes prior same-CLI session)"
+      "description": "Targeted fixes for Code Review findings (warm-cache resume or compacted handoff)"
+    },
+    "context_compact": {
+      "agents": ["agy_tester", "sol"],
+      "phase": "ops",
+      "sandbox": "read-only",
+      "description": "Lightweight context compactor for cold-cache continuations & mid-run failover"
     },
     "monitor": {
-      "agent": "helium",
+      "agents": ["helium"],
       "phase": "ops",
       "intervalSec": 300,
       "description": "Periodic 5-minute Swarm health and liveness monitoring"
