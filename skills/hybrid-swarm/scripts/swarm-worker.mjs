@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * swarm-worker.mjs (v0.2.2)
+ * swarm-worker.mjs (v0.2.3)
  *
  * Zero-dependency dual-backend runner with two-layer (`agents` + `tasks`) routing
  * bridging Antigravity Swarm to:
@@ -44,7 +44,6 @@ const BOOLEAN_FLAGS = new Set([
   'json-result',
   'dry-run',
   'purge-runs',
-  'public-only',
   'help',
 ]);
 
@@ -270,6 +269,27 @@ function resolveAgyBaseUrl(flags, cfg) {
   return { value: normalized, source, strippedV1Beta };
 }
 
+function resolveAgentConfig(profilesConfig, agentName, trail = []) {
+  const rawCfg = profilesConfig.agents?.[agentName];
+  if (!rawCfg || typeof rawCfg !== 'object') {
+    const validAgents = Object.keys(profilesConfig.agents || {}).join(', ');
+    throw new Error(`Unknown agent "${agentName}". Available agents: [${validAgents}].`);
+  }
+  if (!rawCfg.extends) {
+    return { ...rawCfg };
+  }
+  const parentName = String(rawCfg.extends).trim();
+  if (parentName === agentName || trail.includes(parentName)) {
+    throw new Error(
+      `Circular agent "extends" detected: ${[...trail, agentName, parentName].join(' -> ')}.`
+    );
+  }
+  const parentCfg = resolveAgentConfig(profilesConfig, parentName, [...trail, agentName]);
+  const merged = { ...parentCfg, ...rawCfg };
+  delete merged.extends;
+  return merged;
+}
+
 function mergeAgentAndTask(agentCfg, taskCfg) {
   const merged = { ...agentCfg };
   if (taskCfg && typeof taskCfg === 'object') {
@@ -314,11 +334,7 @@ function resolveExecutionTarget({ flags, profilesConfig, prevRun }) {
   if (!agentName) {
     throw new Error('Could not resolve target agent. Specify --task <task> or --agent <agent>.');
   }
-  const agentCfg = profilesConfig.agents?.[agentName];
-  if (!agentCfg) {
-    const validAgents = Object.keys(profilesConfig.agents || {}).join(', ');
-    throw new Error(`Unknown agent "${agentName}". Available agents: [${validAgents}].`);
-  }
+  const agentCfg = resolveAgentConfig(profilesConfig, agentName);
 
   const effectiveCfg = mergeAgentAndTask(agentCfg, taskCfg);
   const backend = flags.backend || effectiveCfg.backend;
@@ -1552,9 +1568,11 @@ function cmdProfiles(profilesPath, profilesConfig) {
   console.log(`Default idle sec: ${profilesConfig.defaultIdleTimeoutSec ?? 600}`);
   console.log('');
   console.log('Agents (Model Pool):');
-  for (const [name, cfg] of Object.entries(profilesConfig.agents || {})) {
-    console.log(`- ${name} [backend=${cfg.backend}]:`);
-    console.log(`    model:          ${cfg.model}`);
+  for (const [name, rawCfg] of Object.entries(profilesConfig.agents || {})) {
+    const cfg = resolveAgentConfig(profilesConfig, name);
+    const extNote = rawCfg.extends ? ` (extends ${rawCfg.extends})` : '';
+    console.log(`- ${name} [agent=${formatAgentCliDisplay(cfg.backend)}]${extNote}:`);
+    console.log(`    llm:            ${cfg.model}`);
     if (cfg.effort) console.log(`    effort:         ${cfg.effort}`);
     if (cfg.backend === 'agy') {
       const k = resolveAgyApiKey({}, cfg);
@@ -1602,7 +1620,12 @@ function renderRoutingTableMarkdown(profilesConfig) {
   };
 
   for (const [taskName, tcfg] of Object.entries(profilesConfig.tasks || {})) {
-    const acfg = profilesConfig.agents?.[tcfg.agent] || {};
+    let acfg = {};
+    try {
+      acfg = resolveAgentConfig(profilesConfig, tcfg.agent);
+    } catch {
+      acfg = { backend: 'MISSING_AGENT', model: '?' };
+    }
     const merged = mergeAgentAndTask(acfg, tcfg);
     const phase = phaseTitles[tcfg.phase] || tcfg.phase || 'Other';
     const agentCli = formatAgentCliDisplay(merged.backend);
@@ -1628,80 +1651,10 @@ function renderRoutingTableMarkdown(profilesConfig) {
   return rows.join('\n');
 }
 
-function cmdSyncSkill(flags) {
-  const skillPath = path.join(SKILL_ROOT, 'SKILL.md');
-  const localRoutingPath = path.join(SKILL_ROOT, 'ROUTING.local.md');
-  const exampleProfilesPath = path.join(SKILL_ROOT, 'profiles.example.json');
-  const liveProfilesPath = path.resolve(flags.profiles || DEFAULT_PROFILES_PATH);
-
-  // 1. Update local git-ignored ROUTING.local.md from private profiles.json (unless --public-only)
-  if (!flags['public-only']) {
-    if (!fs.existsSync(liveProfilesPath)) {
-      throw new Error(`Live profiles file not found: ${liveProfilesPath}. Run with --public-only or create profiles.json first.`);
-    }
-    const { config: liveCfg } = loadProfiles(liveProfilesPath);
-    const liveTable = renderRoutingTableMarkdown(liveCfg);
-    const localDoc = [
-      '# Local Hybrid Swarm Routing Table (Auto-Generated)',
-      '',
-      '> Auto-generated from your local `profiles.json` by `node swarm-worker.mjs sync-skill`.',
-      '> This file is git-ignored and intentionally contains **no API keys or endpoints**.',
-      '',
-      liveTable,
-      '',
-    ].join('\n');
-    fs.writeFileSync(localRoutingPath, localDoc, 'utf8');
-    console.log(`[sync-skill] Updated local routing table: ${localRoutingPath}`);
-  }
-
-  // 2. Refresh public example table inside SKILL.md from profiles.example.json
-  if (fs.existsSync(exampleProfilesPath) && fs.existsSync(skillPath)) {
-    const { config: exCfg } = loadProfiles(exampleProfilesPath);
-    const exTable = renderRoutingTableMarkdown(exCfg);
-    const beginMarker = '<!-- BEGIN:ROUTING_TABLE -->';
-    const endMarker = '<!-- END:ROUTING_TABLE -->';
-    const skillRaw = stripBom(fs.readFileSync(skillPath, 'utf8'));
-    const bIdx = skillRaw.indexOf(beginMarker);
-    const eIdx = skillRaw.indexOf(endMarker);
-    if (bIdx === -1 || eIdx === -1 || eIdx < bIdx) {
-      throw new Error(`SKILL.md is missing ${beginMarker} ... ${endMarker} markers.`);
-    }
-    const updatedSkill =
-      skillRaw.slice(0, bIdx + beginMarker.length) +
-      '\n' +
-      exTable +
-      '\n' +
-      skillRaw.slice(eIdx);
-    fs.writeFileSync(skillPath, updatedSkill, 'utf8');
-    console.log(`[sync-skill] Updated public routing table in: ${skillPath}`);
-  }
-}
-
 function cmdTasks(profilesPath, profilesConfig) {
   console.log(`Profiles file: ${profilesPath}`);
   console.log('');
-  const phases = new Map();
-  for (const [taskName, tcfg] of Object.entries(profilesConfig.tasks || {})) {
-    const phase = tcfg.phase || 'other';
-    if (!phases.has(phase)) phases.set(phase, []);
-    phases.get(phase).push([taskName, tcfg]);
-  }
-  for (const [phase, items] of phases.entries()) {
-    console.log(`[phase: ${phase}]`);
-    for (const [taskName, tcfg] of items) {
-      const acfg = profilesConfig.agents?.[tcfg.agent];
-      const merged = mergeAgentAndTask(acfg || {}, tcfg);
-      const agentCli = formatAgentCliDisplay(merged.backend);
-      const llm = merged.model || '?';
-      const effort = merged.effort ? ` effort=${merged.effort}` : '';
-      const extra = [];
-      if (merged.backend === 'codex' && merged.sandbox) extra.push(`sandbox=${merged.sandbox}`);
-      if (tcfg.intervalSec) extra.push(`interval=${tcfg.intervalSec}s`);
-      const extraStr = extra.length ? ` (${extra.join(', ')})` : '';
-      console.log(`  - ${taskName.padEnd(18)} | profile=${tcfg.agent.padEnd(10)} | agent=${agentCli.padEnd(23)} | llm=${llm}${effort}${extraStr}`);
-      if (tcfg.description) console.log(`      ${tcfg.description}`);
-    }
-  }
+  console.log(renderRoutingTableMarkdown(profilesConfig));
   const aliases = profilesConfig.roleAliases || {};
   if (Object.keys(aliases).length > 0) {
     console.log('');
@@ -2066,9 +2019,18 @@ function cmdDoctor(profilesPath, profilesConfig) {
   let healthy = okCodex && okAgy;
   console.log('');
   console.log('agents:');
-  for (const [name, cfg] of Object.entries(profilesConfig.agents || {})) {
+  for (const [name, rawCfg] of Object.entries(profilesConfig.agents || {})) {
+    let cfg;
+    try {
+      cfg = resolveAgentConfig(profilesConfig, name);
+    } catch (err) {
+      healthy = false;
+      console.log(`  - ${name}: ERROR (${err.message})`);
+      continue;
+    }
+    const extNote = rawCfg.extends ? ` (extends ${rawCfg.extends})` : '';
     if (cfg.backend === 'antigravity') {
-      console.log(`  - ${name} [antigravity]: model=${cfg.model} -> OK (native)`);
+      console.log(`  - ${name} [antigravity]${extNote}: llm=${cfg.model} -> OK (native)`);
     } else if (cfg.backend === 'codex') {
       const found = cachedSlugs ? cachedSlugs.has(cfg.model) : null;
       const status =
@@ -2078,7 +2040,7 @@ function cmdDoctor(profilesPath, profilesConfig) {
             ? 'WARNING (not in ~/.codex/models_cache.json)'
             : 'unchecked';
       if (found === false) healthy = false;
-      console.log(`  - ${name} [codex]: model=${cfg.model} effort=${cfg.effort} -> ${status}`);
+      console.log(`  - ${name} [codex]${extNote}: llm=${cfg.model} effort=${cfg.effort} -> ${status}`);
     } else if (cfg.backend === 'agy') {
       const k = resolveAgyApiKey({}, cfg);
       const u = resolveAgyBaseUrl({}, cfg);
@@ -2089,10 +2051,10 @@ function cmdDoctor(profilesPath, profilesConfig) {
         ? `${u.value} (via ${u.source})`
         : 'default Gemini API (fill agents.' + name + '.baseUrl in profiles.json if using 3rd-party proxy)';
       if (!k) healthy = false;
-      console.log(`  - ${name} [agy]: model=${cfg.model} key=${keyStatus} endpoint=${urlStatus}`);
+      console.log(`  - ${name} [agy]${extNote}: llm=${cfg.model} key=${keyStatus} endpoint=${urlStatus}`);
     } else {
       healthy = false;
-      console.log(`  - ${name}: INVALID backend "${cfg.backend}"`);
+      console.log(`  - ${name}${extNote}: INVALID backend "${cfg.backend}"`);
     }
   }
 
@@ -2129,7 +2091,6 @@ function printHelp() {
   node swarm-worker.mjs ledgers [--swarm-id <id>]
   node swarm-worker.mjs profiles
   node swarm-worker.mjs tasks
-  node swarm-worker.mjs sync-skill [--public-only]
   node swarm-worker.mjs doctor
   node swarm-worker.mjs status --run <run_id>
   node swarm-worker.mjs list [--limit 10]
@@ -2174,11 +2135,6 @@ async function main() {
   const cmd = positional[0];
   if (!cmd || cmd === 'help' || flags.help) {
     printHelp();
-    return;
-  }
-
-  if (cmd === 'sync-skill') {
-    cmdSyncSkill(flags);
     return;
   }
 

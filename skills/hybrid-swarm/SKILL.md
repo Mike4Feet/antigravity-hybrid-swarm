@@ -2,24 +2,23 @@
 name: hybrid-swarm
 description: >-
   Table-driven, dual-backend hybrid Swarm orchestrator bridging Antigravity
-  Swarm with external Codex CLI and Antigravity CLI (`agy`) workers. Model
-  assignments, CLI runtimes, and task routing live solely in `profiles.json`
-  (and auto-generated `ROUTING.local.md`) so changing models or reassigning
-  tasks requires zero edits to this skill.
+  Swarm with external Codex CLI and Antigravity CLI (`agy`) workers. All model
+  assignments, CLI runtimes, custom sub-agents, and task routing live solely in
+  `profiles.json` (loaded live via `node swarm-worker.mjs tasks`), so changing
+  models or reassigning tasks requires zero edits to this skill.
 ---
 
-# Hybrid Swarm Orchestrator (v0.2.2 — Table-Driven `agents` + `tasks`)
+# Hybrid Swarm Orchestrator (v0.2.3 — Live Single-Source-of-Truth Routing)
 
 Use this skill to execute a full-lifecycle multi-agent pipeline inside
-Antigravity Swarm. **Never hardcode models or assume fixed task-to-agent
-assignments** — always read the live routing table from the user's
-[profiles.json](./profiles.json) (via `node $runner tasks` or auto-generated
-`ROUTING.local.md`).
+Antigravity Swarm. **Never hardcode models, profile names, or fixed
+task-to-agent bindings** — `profiles.json` is the sole source of truth and is
+loaded live on every run.
 
 ## Step 0 — Preflight & Load Live Routing Table
 
 Whenever the user invokes `/swarm` mentioning `hybrid-swarm` and a goal (the
-user does **not** need to list roles or models manually):
+user does **not** need to spell out roles or models):
 
 1. Set the runner path:
    - Windows PowerShell:
@@ -30,66 +29,44 @@ user does **not** need to list roles or models manually):
      ```bash
      runner="$HOME/.gemini/config/plugins/hybrid-swarm/skills/hybrid-swarm/scripts/swarm-worker.mjs"
      ```
-2. Run preflight & load the live task routing table (this is the **sole source
-   of truth** for every stage's `Profile`, `Agent (CLI)`, `LLM (Model)`,
-   `sandbox`, and `intervalSec`):
+2. Run preflight & print the live Markdown routing table (`Phase | Task | Profile | Agent (CLI) | LLM (Model) | Sandbox / Cadence | Responsibility`) directly from `profiles.json`:
    ```powershell
    node $runner doctor
    node $runner tasks
    ```
-   *(If `ROUTING.local.md` exists in this skill folder, it mirrors `profiles.json`,
-   but `node $runner tasks` is always live and authoritative.)*
-3. Call `swarm(action="models")` to confirm exact Antigravity display names for
-   every task whose `Agent (CLI)` is `Antigravity (Native)` (such as `design_plan`,
-   `code_review`, `monitor`, and the Coordinator / proxy host profile).
+3. Call `swarm(action="models")` to confirm exact Antigravity model display
+   names matching every `Antigravity (Native)` row in the live table (e.g.,
+   `design_plan` / `code_review` for Coordinator, Verifier, and proxy hosts;
+   `monitor` for Monitor).
 4. Generate one unique `SWARM_ID` for this task (matching
-   `[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}`, e.g. `feature-x-20261231-0230`) and pass
+   `[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}`, e.g. `feature-x-20261231-1200`) and pass
    `--swarm-id <SWARM_ID>` to **every** external CLI invocation.
 
-## Task Routing Table (Public Example — Live Runs Follow `profiles.json`)
+## Live Table-Driven Execution Engine
 
-> Auto-synced from `profiles.example.json` via `node $runner sync-skill`.
-> Local runs follow your private `profiles.json` (`ROUTING.local.md` / `node $runner tasks`).
-
-<!-- BEGIN:ROUTING_TABLE -->
-| Phase | Task (`--task`) | Profile | Agent (CLI) | LLM (Model) | Sandbox / Cadence | Responsibility |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Design** | `design_plan` | `neon` | Antigravity (Native) | `Gemini Neon (High)` | Native | Overall & detailed design plan authoring |
-| **Design** | `plan_review` | `astra` | Codex CLI | `gpt-5.3-codex` (`high`) | `read-only` | Read-only plan review (never modifies repository files) |
-| **Design** | `plan_refine` | `neon` | Antigravity (Native) | `Gemini Neon (High)` | Native | Plan refinement incorporating review feedback |
-| **Design** | `test_design` | `neon` | Antigravity (Native) | `Gemini Neon (High)` | Native | Test strategy, test matrix, and regression scope authoring |
-| **Dev** | `implement` | `astra` | Codex CLI | `gpt-5.3-codex` (`high`) | `workspace-write` | Primary code implementation |
-| **Verify** | `test_regression` | `agy_tester` | Antigravity CLI (`agy`) | `gemini-2.5-flash` (`high`) | Headless (`stream-json`) | Test execution, edge-case authoring, and regression verification |
-| **Verify** | `bug_triage` | `neon` | Antigravity (Native) | `Gemini Neon (High)` | Native | Deep root-cause bug investigation and triage |
-| **Dev** | `fix_test_failure` | `sol` | Codex CLI | `gpt-5-codex-mini` (`high`) | `workspace-write` | Fix failing tests (seamlessly resumes the implement or prior fixer Codex session) |
-| **Review** | `code_review` | `neon` | Antigravity (Native) | `Gemini Neon (High)` | Native | Independent Code Review (initial & final gate) |
-| **Review** | `fix_review_defect` | `sol` | Codex CLI | `gpt-5-codex-mini` (`high`) | `workspace-write` | Targeted fixes for Code Review findings (resumes prior fixer or implement Codex session) |
-| **Ops** | `monitor` | `helium` | Antigravity (Native) | `Gemini Helium (Medium)` | Every `300s` | Periodic 5-minute Swarm health and liveness monitoring |
-<!-- END:ROUTING_TABLE -->
-
-## Table-Driven Execution Engine (Zero Hardcoded Model Bindings)
-
-Every lifecycle stage executes strictly by looking up its `task` row in the
-live routing table:
+Every stage executes strictly according to its row in `node $runner tasks`:
 
 1. **Dispatch by `Agent (CLI)`**:
    - **`Antigravity (Native)`**: Executed natively by Coordinator, Verifier, or
      Monitor using the row's `LLM (Model)`. **Never** invoke `swarm-worker.mjs`
      for a native task.
    - **External CLI (`Codex CLI` or `Antigravity CLI (agy)`)**: Spawn (or reuse)
-     a thin Antigravity Swarm Proxy Worker (using the Coordinator/proxy host
-     model from `agents.neon.model`) that delegates to:
+     a thin Antigravity Swarm Proxy Worker (using the Coordinator's native
+     model) that delegates to:
      `node $runner run --task <TASK> --swarm-id <SWARM_ID> ...`
+   - Any custom profile added under `agents` in `profiles.json` (standalone or
+     inheriting via `"extends": "<parent>"`) works automatically when
+     referenced by `tasks` or invoked with `--agent <name>`.
 2. **Automatic Same-CLI / Cross-Model `resume` Rule**:
    - Whenever a follow-up task runs on the **same `Agent (CLI)`** as a prior
-     relevant `run_id` (for example: multi-round `plan_review` → `plan_review`,
+     relevant `run_id` (e.g., multi-round `plan_review` → `plan_review`,
      `implement` → `fix_test_failure`, `fix_test_failure` → `fix_review_defect`,
      or `test_regression` → `test_regression`), **prefer**:
      `node $runner resume --run <REF_RUN_ID> --task <TASK> --swarm-id <SWARM_ID> ...`
-     `swarm-worker.mjs` automatically preserves conversation context AND
+     `swarm-worker.mjs` preserves full conversation context AND automatically
      switches to the new task's configured `LLM (Model)` when profiles differ.
    - If the target task uses a **different `Agent (CLI)`** than the prior run
-     (or no prior run exists), run a fresh `run --task <TASK> ...`.
+     (or no prior run exists), start a fresh `run --task <TASK> ...`.
 
 ## Pipeline Stage Flow
 
@@ -127,7 +104,7 @@ live routing table:
      `WaitMsBeforeAsync: 5000` and `NotificationTimeoutSeconds: 240` (4m), then
      sleep at 0 tokens. If the 4m heartbeat fires while still running, check
      `node $runner active --swarm-id <SWARM_ID> --tail 5`, post a concise
-     progress update, and keep waiting.
+     progress update (without `@mention`), and keep waiting.
    - `swarm-worker.mjs` runs a built-in 0-token Idle Watchdog (default `600s`
      complete silence → terminates hung process tree with exit code `124`).
 4. **Rule 4 — Session Isolation & Dual-Condition Cleanup Gate**:
@@ -168,7 +145,7 @@ live routing table:
 
 ## 3 Generic Swarm Brief Templates (Model-Agnostic)
 
-### 1. Monitor Brief (uses `tasks.monitor` LLM & `intervalSec` from `profiles.json`)
+### 1. Monitor Brief (uses `tasks.monitor` LLM & `intervalSec` from live table)
 
 ```markdown
 You are the Swarm Monitor.
@@ -199,7 +176,7 @@ Check interval: <INTERVAL_SEC>s (default 300s / 5 minutes).
    - When the swarm is completely finished and idle, stop scheduling timers.
 ```
 
-### 2. Native Verifier Brief (uses `tasks.code_review` / `tasks.bug_triage` LLM from `profiles.json`)
+### 2. Native Verifier Brief (uses `tasks.code_review` / `tasks.bug_triage` LLM from live table)
 
 ```markdown
 You are the independent Native Verifier, owning `bug_triage` and `code_review`.

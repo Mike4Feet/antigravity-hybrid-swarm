@@ -58,19 +58,25 @@ cp ~/.gemini/config/plugins/hybrid-swarm/skills/hybrid-swarm/profiles.example.js
 
 ### 3. 编辑 `skills/hybrid-swarm/profiles.json`
 
-- **`agents`（模型池）**：填入你实际可用的模型名与推理强度 `effort`。
-  - 对于 `agy_tester`，可直接把 `apiKey` 和 `baseUrl` 填在 `profiles.json` 中（保存即刻生效，无需重启 Antigravity）；也可以留空改用环境变量 `SWARM_AGY_API_KEY` / `SWARM_AGY_BASE_URL`。
+- **`agents`（模型池）**：填入各槽位实际可用的模型名与推理强度 `effort`，也支持自由新增自定义子 Agent（完整定义，或通过 `"extends": "<父槽位>"` 继承已有槽位的 `backend` / `apiKey` / `baseUrl` 等配置，只覆盖差异字段）：
+  ```json
+  "agy_pro": {
+    "extends": "agy_tester",
+    "model": "gemini-2.5-pro",
+    "description": "继承 agy_tester 的 apiKey 和 baseUrl，仅切换更强模型"
+  }
+  ```
+  - 对于 `agy` 槽位，可直接把 `apiKey` 和 `baseUrl` 填在 `profiles.json` 中（保存即刻生效，无需重启 Antigravity）；也可以留空改用环境变量 `SWARM_AGY_API_KEY` / `SWARM_AGY_BASE_URL`。
   - 读取优先级：`命令行参数 > SWARM_AGY_* 环境变量 > profiles.json > GEMINI_API_KEY / GOOGLE_GEMINI_BASE_URL`。
   - 使用官方 Google AI Studio 时 `baseUrl` 留空；使用第三方 Gemini 兼容中转时填根地址（末尾无需带 `/v1beta`）。
-- **`tasks`（任务路由表）**：按需调整每个阶段指派给哪个 `agent` 槽位。
+- **`tasks`（任务路由表）**：按需调整每个阶段（或新增自定义任务）指派给 `agents` 中的任意槽位。
 
-### 4. 自检并同步本地路由表
+### 4. 自检配置
 
 ```powershell
 $r = "$env:USERPROFILE\.gemini\config\plugins\hybrid-swarm\skills\hybrid-swarm\scripts\swarm-worker.mjs"
-node $r doctor      # 校验 CLI、模型、API Key 与任务路由完整性
-node $r sync-skill  # 从 profiles.json 生成本地 ROUTING.local.md（不提交 Git）
-node $r tasks       # 查看当前生效的 Agent (CLI) 与 LLM 路由表
+node $r doctor  # 校验 CLI、模型、API Key、extends 继承与任务路由完整性
+node $r tasks   # 实时打印 Agent (CLI) 与 LLM 的 Markdown 路由表
 ```
 
 ---
@@ -93,10 +99,9 @@ node $r tasks       # 查看当前生效的 Agent (CLI) 与 LLM 路由表
 ```powershell
 $r = "$env:USERPROFILE\.gemini\config\plugins\hybrid-swarm\skills\hybrid-swarm\scripts\swarm-worker.mjs"
 
-node $r doctor                                 # 环境、模型、Key 与路由全量自检
+node $r doctor                                 # 环境、模型、Key、继承与路由全量自检
 node $r profiles                               # 查看模型池配置（API Key 自动脱敏）
-node $r tasks                                  # 查看按阶段分组的 Agent (CLI) + LLM 路由表
-node $r sync-skill                             # 同步生成本地 ROUTING.local.md 与公开表格
+node $r tasks                                  # 实时打印 Agent (CLI) + LLM 的 Markdown 路由表
 node $r active [--tail 5]                      # 查看运行中的外部 CLI 进度与最近 5 行时间戳日志
 node $r ledgers                                # 查看所有追踪中的 Swarm 会话账本
 node $r cleanup --swarm-id <ID> --dry-run      # 预览指定 Swarm 将清理的外部会话

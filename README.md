@@ -58,19 +58,25 @@ cp ~/.gemini/config/plugins/hybrid-swarm/skills/hybrid-swarm/profiles.example.js
 
 ### 3. Edit `skills/hybrid-swarm/profiles.json`
 
-- **`agents`**: Configure the exact LLM slug and reasoning `effort` for each profile (`neon`, `helium`, `astra`, `sol`, `agy_tester`).
-  - For `agy_tester`, fill `apiKey` and `baseUrl` directly in `profiles.json` (takes effect immediately, no App restart needed), or leave them empty and set `SWARM_AGY_API_KEY` / `SWARM_AGY_BASE_URL` environment variables.
+- **`agents`**: Configure the exact LLM slug and reasoning `effort` for each profile (`neon`, `helium`, `astra`, `sol`, `agy_tester`), or add your own custom sub-agents (standalone or inheriting an existing profile via `"extends": "<parent>"`):
+  ```json
+  "agy_pro": {
+    "extends": "agy_tester",
+    "model": "gemini-2.5-pro",
+    "description": "Inherits apiKey and baseUrl from agy_tester with a stronger model"
+  }
+  ```
+  - For `agy` profiles, fill `apiKey` and `baseUrl` directly in `profiles.json` (takes effect immediately, no App restart needed), or leave them empty and set `SWARM_AGY_API_KEY` / `SWARM_AGY_BASE_URL` environment variables.
   - Precedence: `CLI flags > SWARM_AGY_* env > profiles.json > GEMINI_API_KEY / GOOGLE_GEMINI_BASE_URL`.
   - Leave `baseUrl` blank for the official Google Gemini API, or set your Gemini-compatible proxy root URL (without trailing `/v1beta`).
-- **`tasks`**: Map any lifecycle stage to any profile under `agents`.
+- **`tasks`**: Map any lifecycle stage (or custom task) to any profile under `agents`.
 
-### 4. Validate & Sync Local Routing Table
+### 4. Validate Your Setup
 
 ```powershell
 $r = "$env:USERPROFILE\.gemini\config\plugins\hybrid-swarm\skills\hybrid-swarm\scripts\swarm-worker.mjs"
-node $r doctor      # Verify CLIs, models, API key, and task references
-node $r sync-skill  # Generate local git-ignored ROUTING.local.md from profiles.json
-node $r tasks       # Print the active Agent (CLI) + LLM routing table
+node $r doctor  # Verify CLIs, models, API key, extends inheritance, and task references
+node $r tasks   # Print the live Agent (CLI) + LLM Markdown routing table
 ```
 
 ---
@@ -95,8 +101,7 @@ $r = "$env:USERPROFILE\.gemini\config\plugins\hybrid-swarm\skills\hybrid-swarm\s
 
 node $r doctor                                 # Preflight health check
 node $r profiles                               # Show agents model pool (API keys masked)
-node $r tasks                                  # Show phase-grouped Agent (CLI) + LLM routing table
-node $r sync-skill                             # Regenerate ROUTING.local.md (and public SKILL.md table)
+node $r tasks                                  # Print live Agent (CLI) + LLM Markdown routing table
 node $r active [--tail 5]                      # Show live running external CLI workers + last 5 events
 node $r ledgers                                # List tracked Swarm session ledgers
 node $r cleanup --swarm-id <ID> --dry-run      # Preview sessions belonging to <ID>
