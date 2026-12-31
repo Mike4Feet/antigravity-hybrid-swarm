@@ -72,8 +72,8 @@ cp ~/.gemini/config/plugins/hybrid-swarm/skills/hybrid-swarm/profiles.example.js
   - `"auto"` (recommended default): native `resume` while prompt cache is warm (`<= 300s`, same CLI & model); otherwise compacts via `tasks.context_compact` into a clean session.
   - `"compact"`: always compact prior run lineage via `tasks.context_compact` into a fresh session.
   - `"resume"`: always use native CLI `resume` on the same CLI (auto-compacts only across different CLIs).
-  - Individual tasks can override this with `"continuity": "auto" | "compact" | "resume" | "fresh"`.
-- **`agents`**: Configure each profile's `backend`, `model`, `effort`, and optional `apiKey` / `baseUrl`, or derive sub-agents via `"extends": "<parent>"`:
+  - Individual external CLI tasks can override this with `"continuity": "auto" | "compact" | "resume" | "fresh"`.
+- **`agents` (Model Pool)**: Configure each profile's `backend`, `model`, `effort`, and optional `apiKey` / `baseUrl`, or derive sub-agents via `"extends": "<parent>"`:
   ```json
   "claude_opus": {
     "extends": "claude_sonnet",
@@ -81,7 +81,11 @@ cp ~/.gemini/config/plugins/hybrid-swarm/skills/hybrid-swarm/profiles.example.js
     "effort": "high"
   }
   ```
-- **`tasks`**: Route each stage to an ordered `"agents": ["primary", "backup"]` list:
+  - **`backend: "antigravity"` (Desktop Native)**: Runs inside Antigravity Desktop Swarm. `model` accepts either display names (e.g. `"Gemini Carbon (High)"`, `"Gemini Helium (Medium)"`) or model IDs (e.g. `"gemini-4-carbon-high"`, `"gemini-4-hydrogen-low"`).
+  - **`backend: "codex"` | `"claude"` | `"agy"` (External CLIs)**:
+    - `claude`: Leave `apiKey` / `baseUrl` empty to use native `claude auth` login, or fill `apiKey` (or `authToken`) and `baseUrl` (or `SWARM_CLAUDE_*` env) for Anthropic API / compatible gateways.
+    - `agy`: Fill `apiKey` and optional `baseUrl` (without trailing `/v1beta`, or `SWARM_AGY_*` env) for Google AI Studio or Gemini-compatible gateways.
+- **`tasks` (Routing & Failover Rules)**:
   ```json
   "implement": {
     "agents": ["astra", "claude_sonnet"],
@@ -90,6 +94,10 @@ cp ~/.gemini/config/plugins/hybrid-swarm/skills/hybrid-swarm/profiles.example.js
     "description": "Primary production code implementation"
   }
   ```
+  - **Coordinator Model Selection**: There is no `coordinator` field in `profiles.json` — **the model selected in the Antigravity Desktop chat dropdown when starting `/swarm` acts as the Coordinator**. Native tasks handled directly by the Coordinator (`design_plan`, `plan_refine`, `test_design`) run on that Desktop-selected model, while separately spawned native workers (`monitor`, or a native `verifier` for `bug_triage` / `code_review`) use the `model` configured in their `agents` entry (tip: use a `low` / `medium` tier like `"gemini-4-hydrogen-low"` or `"Gemini Helium (Medium)"` for `monitor` to save quota).
+  - **No Mixing Native & External Profiles in Failover Arrays**: Multi-agent failover (`"agents": ["primary", "backup"]`) runs inside the `swarm-worker.mjs` Node.js process, which cannot spawn Desktop native conversations. Every profile in a multi-element `"agents"` list **must be an external CLI** (`codex`, `agy`, or `claude`); native `backend: "antigravity"` profiles must be used alone (e.g. `"agents": ["carbon"]`).
+  - **`tasks.context_compact` Requires External CLI Profiles**: Because compaction runs synchronously inside `swarm-worker.mjs` before launching the next CLI session, `context_compact.agents` must only list external CLI profiles (e.g. `["agy_tester", "sol"]`). To use Gemini Helium/Hydrogen for compaction, configure it via `backend: "agy"` rather than `backend: "antigravity"`.
+  - **CLI-Only Task Fields**: Task overrides such as `"continuity"` and `"sandbox"` apply to external CLI tasks and are safely ignored when a task routes to `backend: "antigravity"`.
 
 ### 4. Validate Your Setup
 

@@ -72,7 +72,7 @@ cp ~/.gemini/config/plugins/hybrid-swarm/skills/hybrid-swarm/profiles.example.js
   - `"auto"`（推荐默认）：同 CLI + 同模型且距上轮结束 `<= 300s`（缓存仍热）时走原生 `resume`；超时或跨模型 / 跨 CLI 时自动调用 `tasks.context_compact` 压缩上下文并开启干净新会话。
   - `"compact"`：所有续接一律先经 `tasks.context_compact` 压缩后开新会话。
   - `"resume"`：同 CLI 一律走原生 `resume`（仅在跨不同 CLI 时自动压缩交接）。
-  - 单个任务也可通过 `"continuity": "auto" | "compact" | "resume" | "fresh"` 独立覆盖（例如 `test_design` 默认设为 `"fresh"` 强制干净启动）。
+  - 单个外部 CLI 任务可通过 `"continuity": "auto" | "compact" | "resume" | "fresh"` 独立覆盖（例如 `test_design` 默认设为 `"fresh"` 强制干净启动）。
 - **`agents`（模型池）**：配置各槽位的 `backend`、`model`、`effort` 及可选的 `apiKey` / `baseUrl`，支持通过 `"extends": "<父槽位>"` 派生子槽位：
   ```json
   "claude_opus": {
@@ -81,7 +81,11 @@ cp ~/.gemini/config/plugins/hybrid-swarm/skills/hybrid-swarm/profiles.example.js
     "effort": "high"
   }
   ```
-- **`tasks`（任务路由与容灾链）**：每个任务的 `"agents"` 为有序数组 `["主力槽位", "备用槽位"]`：
+  - **`backend: "antigravity"`（桌面原生内置）**：在 Antigravity 桌面版 Swarm 内直接运行，`model` 同时支持显示名称（如 `"Gemini Carbon (High)"`、`"Gemini Helium (Medium)"`）和模型 ID（如 `"gemini-4-carbon-high"`、`"gemini-4-hydrogen-low"`）。
+  - **`backend: "codex"` | `"claude"` | `"agy"`（外部 CLI）**：
+    - `claude`：`apiKey` / `baseUrl` 留空时默认使用原生 `claude auth` 登录；也可直接填 `apiKey`（或 `authToken`）与 `baseUrl`（或 `SWARM_CLAUDE_*` 环境变量）走 Anthropic API / 第三方兼容中转。
+    - `agy`：填写 `apiKey` 及可选 `baseUrl`（末尾不带 `/v1beta`，或设置 `SWARM_AGY_*` 环境变量）走 Google AI Studio 或第三方 Gemini 兼容中转。
+- **`tasks`（任务路由与容灾规则）**：
   ```json
   "implement": {
     "agents": ["astra", "claude_sonnet"],
@@ -90,6 +94,10 @@ cp ~/.gemini/config/plugins/hybrid-swarm/skills/hybrid-swarm/profiles.example.js
     "description": "主力功能与代码开发（astra 故障或中断时自动经 context_compact 接力给 claude_sonnet）"
   }
   ```
+  - **Coordinator 模型由桌面端下拉框决定**：`profiles.json` 中没有单独的 `coordinator` 字段——**你在 Antigravity 桌面版发起 `/swarm` 时聊天框选中的模型即为 Coordinator**。由 Coordinator 直接执行的原生任务（`design_plan`、`plan_refine`、`test_design`）会直接运行在该桌面所选模型上；而单独派出的原生子 Worker（如 `monitor`，或原生模式下的 `bug_triage` / `code_review` `verifier`）则会按 `agents` 中配置的 `model` 启动（建议 `monitor` 使用 `"gemini-4-hydrogen-low"` 或 `"Gemini Helium (Medium)"` 等中低推理档位以节省配额）。
+  - **多 Agent 容灾数组不可混入 `antigravity` 原生槽位**：`"agents": ["主力", "备用"]` 的故障切换是在 `swarm-worker.mjs`（Node.js 子进程）内自动执行的，Node 脚本无法在内部拉起桌面版原生会话。因此凡配置多个槽位的容灾数组，**所有元素都必须是外部 CLI**（`codex`、`agy`、`claude`）；`backend: "antigravity"` 原生槽位只能作为单元素路由（如 `"agents": ["carbon"]`）。
+  - **`tasks.context_compact` 必须使用外部 CLI 槽位**：上下文压缩是在启动下一轮外部 CLI 前由 `swarm-worker.mjs` 同步调用的，`context_compact.agents` 只能配置外部 CLI 槽位（如 `["agy_tester", "sol"]`）。若希望用 Gemini Helium / Hydrogen 做压缩，请通过 `backend: "agy"` 配置而非 `backend: "antigravity"`。
+  - **CLI 专属字段自动忽略**：任务上的 `"continuity"` 与 `"sandbox"` 仅对外部 CLI 任务生效；当任务路由到 `backend: "antigravity"` 原生槽位时会自动安全忽略（保留在 JSON 中不影响运行，后续切回外部 CLI 时自动生效）。
 
 ### 4. 自检配置
 

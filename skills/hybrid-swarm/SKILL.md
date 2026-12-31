@@ -9,7 +9,7 @@ description: >-
   solely in `profiles.json` (loaded live via `node swarm-worker.mjs tasks`).
 ---
 
-# Hybrid Swarm Orchestrator (v0.3.2)
+# Hybrid Swarm Orchestrator (v0.3.3)
 
 Orchestrate a full-lifecycle multi-agent pipeline in Antigravity Swarm using
 `profiles.json` as the single live source of truth for models, CLI backends,
