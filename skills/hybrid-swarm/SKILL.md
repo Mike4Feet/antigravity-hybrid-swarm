@@ -9,7 +9,7 @@ description: >-
   solely in `profiles.json` (loaded live via `node swarm-worker.mjs tasks`).
 ---
 
-# Hybrid Swarm Orchestrator (v0.3.3)
+# Hybrid Swarm Orchestrator (v0.3.4)
 
 Orchestrate a full-lifecycle multi-agent pipeline in Antigravity Swarm using
 `profiles.json` as the single live source of truth for models, CLI backends,
@@ -47,7 +47,11 @@ and task routing.
 
 ## Coordinator Checklist
 
-1. **Table-Driven Dispatch**: Execute `Antigravity (Native)` tasks directly on the row's native model without calling `swarm-worker.mjs`. Delegate external CLI tasks through thin Swarm proxy workers using `--task <TASK>` only (omit `--agent`; `swarm-worker.mjs` handles `agents` failover automatically — if it exits with `ok=false`, pause that stage and report the error to the user).
+1. **Table-Driven Model & CLI Dispatch**:
+   - **`Antigravity (Native)` rows**: Do not call `swarm-worker.mjs`. Always honor the row's configured `LLM (Model)` (matched via `swarm(action="models")`):
+     - Coordinator may execute `design_plan`, `plan_refine`, or `test_design` in its own turn **only when Coordinator's active model matches the row's `LLM (Model)`**.
+     - Whenever Coordinator's active model **differs** from the row's `LLM (Model)` (e.g., Coordinator is `Hydrogen`/`Helium` while the row specifies `Carbon`/`Neon`), or for `monitor`, `bug_triage`, `code_review`, and native `test_regression`, delegate via `swarm(action="add", name="<worker>", model="<row LLM>", ...)` pinned to that row's exact model (`architect` for design/test-design, `verifier` for triage/review, `monitor` for monitoring) and reuse via `@mention`.
+   - **External CLI rows (`Codex CLI`, `Claude Code CLI`, `Antigravity CLI (agy)`)**: Delegate through thin Swarm proxy workers (omitting `model` in `swarm(action="add")` so proxies inherit Coordinator's model) calling `swarm-worker.mjs` with `--task <TASK>` only (omit `--agent`; if `ok=false` after automatic failover, pause and report the error to the user).
 2. **JIT Worker Lifecycle**: Spawn each worker only when its stage starts, reuse existing workers via `@mention` on later rounds, and leave completed workers sleeping in `waiting` (0 tokens) until final wrap-up (`kill` only after merging and session cleanup).
 3. **Continuity (`run` vs `resume`)**: Use `run` for the first run of a lineage and always for `test_design`. Use `resume --run <LAST_RUN_ID> --task <TASK>` for follow-up rounds in the same lineage (`swarm-worker.mjs` automatically selects warm-cache resume or `context_compact` handoff).
 4. **Temp Prompts & 4m Heartbeats**: Write UTF-8 prompt files to `$env:TEMP\hybrid-swarm-<WORKER>-<TASK>.md` (outside the repo). Run `swarm-worker.mjs` with `WaitMsBeforeAsync: 5000` and `NotificationTimeoutSeconds: 240`; on a 4m wakeup while still running, check `active --swarm-id <SWARM_ID> --tail 5`, post a short board update without `@mention`, and continue waiting.
@@ -89,4 +93,6 @@ You are External CLI Proxy Worker `<WORKER_NAME>`. Delegate execution via `swarm
 3. On exit: if `ok=false`, report the error to `@coordinator` and stop. If `ok=true`, check `git status` / `git diff --stat` and post `<TARGET_CWD>`, `run_id`, `session_id`, changed files, and summary to `<NEXT_RECIPIENT>` (and `@coordinator`).
 ```
 
-- **Native Verifier** *(when `bug_triage` or `code_review` is `Antigravity (Native)`)*: Spawn `verifier` on that row's native model to inspect `<WORKTREE>` `git status` / `git diff`, run targeted verification commands, and post root-cause diagnosis or `VERIFIED` / `CHANGES_REQUESTED` (with `file:line` details) to `@coordinator`.
+- **Native Specialist Workers** *(when a row is `Antigravity (Native)` and uses a dedicated worker)*: Pin `swarm(action="add", model="<row LLM>")` to the exact model from `node $runner tasks`:
+  - `architect` (`design_plan` / `plan_refine` / `test_design` when row model != Coordinator): Follow the Stage Contract above, write `design-plan.md` / `test-design.md` to your own `<Artifact Directory Path>` (or `$env:TEMP\hybrid-swarm-<SWARM_ID>-<doc>.md` without `ArtifactMetadata`), and post the exact absolute file path + concise summary to `@coordinator`.
+  - `verifier` (`bug_triage` / `code_review`): Inspect `<WORKTREE>` `git status` / `git diff`, run targeted verification commands, and post root-cause diagnosis or `VERIFIED` / `CHANGES_REQUESTED` (with `file:line` details) to `@coordinator`.
