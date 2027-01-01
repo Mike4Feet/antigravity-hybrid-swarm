@@ -86,7 +86,7 @@ cp ~/.gemini/config/plugins/hybrid-swarm/skills/hybrid-swarm/profiles.example.js
   ```
   - **`backend: "antigravity"` (Desktop Native)**: Runs inside Antigravity Desktop Swarm. `model` accepts either display names (e.g. `"Gemini Carbon (High)"`, `"Gemini Helium (Medium)"`) or model IDs (e.g. `"gemini-4-carbon-high"`, `"gemini-4-hydrogen-low"`).
   - **`backend: "codex"` | `"claude"` | `"agy"` (External CLIs)**:
-    - `codex`: Keep `"disableMcp": true` (default in `profiles.example.json`) to disable bundled plugin MCPs (`node_repl` / `cua_repl`) and user `config.toml` MCP servers during headless coding/review runs.
+    - `codex`: Keep `"disableMcp": true` (default in `profiles.example.json`; overridable per CLI call via `--enable-mcp`) to disable bundled plugin MCPs (`node_repl` / `cua_repl`) and configured `config.toml` MCP servers during headless coding/review runs.
     - `claude`: Leave `apiKey` / `baseUrl` empty to use native `claude auth` login, or fill `apiKey` (or `authToken`) and `baseUrl` (or `SWARM_CLAUDE_*` env) for Anthropic API / compatible gateways.
     - `agy`: Fill `apiKey` and optional `baseUrl` (without trailing `/v1beta`, or `SWARM_AGY_*` env) for Google AI Studio or Gemini-compatible gateways.
 - **`tasks` (Routing & Failover Rules)**:

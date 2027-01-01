@@ -45,6 +45,7 @@ const BOOLEAN_FLAGS = new Set([
   'structured',
   'ephemeral',
   'disable-mcp',
+  'enable-mcp',
   'dangerously-bypass',
   'subagents',
   'no-subagents',
@@ -706,136 +707,45 @@ function formatClaudeToolDetail(name, input) {
   return '';
 }
 
-function parseFirstTomlKeySegment(raw) {
-  if (typeof raw !== 'string') return null;
-  const s = raw.trim();
-  if (!s) return null;
-  if (s.startsWith('"')) {
-    const m = s.match(/^"((?:\\.|[^"\\])*)"/);
-    if (!m) return null;
-    try {
-      return JSON.parse(m[0]);
-    } catch {
-      return m[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\');
-    }
-  }
-  if (s.startsWith("'")) {
-    const m = s.match(/^'([^']*)'/);
-    return m ? m[1] : null;
-  }
-  const m = s.match(/^([A-Za-z0-9_-]+)/);
-  return m ? m[1] : null;
-}
-
-function extractCodexMcpServerNamesFromToml(rawToml) {
-  const names = new Set();
-  if (typeof rawToml !== 'string' || !rawToml.trim()) return [];
-  const lines = stripBom(rawToml).split(/\r?\n/);
-  let inMcpServersTable = false;
-  let inAnyTable = false;
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-
-    if (trimmed.startsWith('[[')) {
-      inMcpServersTable = false;
-      inAnyTable = true;
-      continue;
-    }
-
-    const tableMatch = trimmed.match(/^\[\s*([^\]]+?)\s*\]\s*(?:#.*)?$/);
-    if (tableMatch) {
-      const header = tableMatch[1].trim();
-      inAnyTable = true;
-      if (header === 'mcp_servers') {
-        inMcpServersTable = true;
-      } else {
-        inMcpServersTable = false;
-        if (/^mcp_servers\s*\./.test(header)) {
-          const rest = header.replace(/^mcp_servers\s*\.\s*/, '');
-          const seg = parseFirstTomlKeySegment(rest);
-          if (seg) names.add(seg);
-        }
+function discoverCodexMcpServers(cwd, env = process.env, codexBin = 'codex') {
+  const probeCwd = cwd && fs.existsSync(cwd) ? path.resolve(cwd) : process.cwd();
+  const target = resolveSpawnTarget(codexBin, ['--disable', 'plugins', 'mcp', 'list', '--json']);
+  const res = spawnSync(target.command, target.args, {
+    cwd: probeCwd,
+    env,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 10000,
+  });
+  if (res.error || res.status !== 0 || !res.stdout) return [];
+  try {
+    const parsed = JSON.parse(stripBom(res.stdout));
+    if (!Array.isArray(parsed)) return [];
+    const names = new Set();
+    for (const item of parsed) {
+      if (item && typeof item.name === 'string' && item.name.trim() && item.enabled !== false) {
+        names.add(item.name.trim());
       }
-      continue;
     }
-
-    if (inMcpServersTable && trimmed.includes('=')) {
-      const seg = parseFirstTomlKeySegment(trimmed);
-      if (seg) names.add(seg);
-    } else if (!inAnyTable && /^mcp_servers\s*\./.test(trimmed) && trimmed.includes('=')) {
-      const rest = trimmed.replace(/^mcp_servers\s*\.\s*/, '');
-      const seg = parseFirstTomlKeySegment(rest);
-      if (seg) names.add(seg);
-    }
+    return [...names].sort();
+  } catch {
+    return [];
   }
-
-  return [...names].sort();
-}
-
-function discoverCodexMcpServers(cwd, env = process.env) {
-  const configPaths = [];
-  const codexHome =
-    env && typeof env.CODEX_HOME === 'string' && env.CODEX_HOME.trim()
-      ? path.resolve(expandHome(env.CODEX_HOME.trim()))
-      : path.join(os.homedir(), '.codex');
-  configPaths.push(path.join(codexHome, 'config.toml'));
-
-  if (cwd) {
-    const resolvedCwd = path.resolve(cwd);
-    const homeNorm =
-      process.platform === 'win32' ? path.resolve(os.homedir()).toLowerCase() : path.resolve(os.homedir());
-    const chain = [];
-    let dir = resolvedCwd;
-    let foundGitRoot = false;
-    while (true) {
-      const dirNorm = process.platform === 'win32' ? dir.toLowerCase() : dir;
-      if (dirNorm === homeNorm && dirNorm !== (process.platform === 'win32' ? resolvedCwd.toLowerCase() : resolvedCwd)) {
-        break;
-      }
-      chain.push(dir);
-      if (fs.existsSync(path.join(dir, '.git'))) {
-        foundGitRoot = true;
-        break;
-      }
-      const parent = path.dirname(dir);
-      if (parent === dir) break;
-      dir = parent;
-    }
-    const projectDirs = foundGitRoot ? chain.reverse() : [resolvedCwd];
-    for (const d of projectDirs) {
-      configPaths.push(path.join(d, '.codex', 'config.toml'));
-    }
-  }
-
-  const servers = new Set();
-  const seenFiles = new Set();
-  for (const cfgPath of configPaths) {
-    const norm = process.platform === 'win32' ? cfgPath.toLowerCase() : cfgPath;
-    if (seenFiles.has(norm) || !fs.existsSync(cfgPath)) continue;
-    seenFiles.add(norm);
-    try {
-      const raw = fs.readFileSync(cfgPath, 'utf8');
-      for (const name of extractCodexMcpServerNamesFromToml(raw)) {
-        servers.add(name);
-      }
-    } catch {
-      // ignore unreadable config file
-    }
-  }
-
-  return [...servers].sort();
 }
 
 function formatTomlKeySegment(key) {
   return /^[A-Za-z0-9_-]+$/.test(key) ? key : JSON.stringify(key);
 }
 
-function buildCodexDisableMcpArgs(cwd, env = process.env) {
+function buildCodexDisableMcpArgs(cwd, env = process.env, codexBin = 'codex') {
   const out = ['--disable', 'plugins'];
-  for (const name of discoverCodexMcpServers(cwd, env)) {
-    out.push('-c', `mcp_servers.${formatTomlKeySegment(name)}.enabled=false`);
+  const servers = discoverCodexMcpServers(cwd, env, codexBin);
+  if (servers.length > 0) {
+    // Use a single top-level inline table override on `mcp_servers` because Codex CLI's `-c`
+    // splits left-hand dotted keys literally on `.` (rejecting `-c mcp_servers."a.b".enabled=false`),
+    // whereas the right-hand TOML inline table is parsed by Codex's full TOML parser and deep-merged.
+    const entries = servers.map((name) => `${formatTomlKeySegment(name)}={enabled=false}`);
+    out.push('-c', `mcp_servers={${entries.join(',')}}`);
   }
   return out;
 }
@@ -854,13 +764,14 @@ function buildCodexExecArgs({
   schemaPath = null,
   lastMessagePath,
   env = process.env,
+  codexBin = 'codex',
 }) {
   const model = flags.model || effectiveCfg.model;
   const effort = flags.effort || effectiveCfg.effort || 'high';
   const sandbox = flags.sandbox || effectiveCfg.sandbox || 'workspace-write';
   const approvalPolicy = effectiveCfg.approvalPolicy || 'never';
   const dangerouslyBypass = Boolean(flags['dangerously-bypass'] || effectiveCfg.dangerouslyBypass);
-  const disableMcp = Boolean(flags['disable-mcp'] || effectiveCfg.disableMcp);
+  const disableMcp = flags['enable-mcp'] ? false : Boolean(flags['disable-mcp'] || effectiveCfg.disableMcp);
 
   const args = ['exec'];
   if (mode === 'resume') {
@@ -894,7 +805,7 @@ function buildCodexExecArgs({
     args.push('-c', `approval_policy="${approvalPolicy}"`);
   }
   if (disableMcp) {
-    args.push(...buildCodexDisableMcpArgs(cwd, env));
+    args.push(...buildCodexDisableMcpArgs(cwd, env, codexBin));
   }
   if (effectiveCfg.skipGitRepoCheck !== false) {
     args.push('--skip-git-repo-check');
@@ -1455,7 +1366,19 @@ function resolveSpawnTarget(binary, args) {
   }
   let cmdPath = null;
   if (/\.(cmd|bat)$/i.test(binary) && fs.existsSync(binary)) {
-    cmdPath = binary;
+    cmdPath = path.resolve(binary);
+  } else if ((path.isAbsolute(binary) || /[\\/]/.test(binary)) && !/\.(exe|com)$/i.test(binary)) {
+    for (const ext of ['.exe', '.com']) {
+      if (fs.existsSync(binary + ext)) {
+        return { command: path.resolve(binary + ext), args };
+      }
+    }
+    for (const ext of ['.cmd', '.bat']) {
+      if (fs.existsSync(binary + ext)) {
+        cmdPath = path.resolve(binary + ext);
+        break;
+      }
+    }
   } else if (!path.isAbsolute(binary) && !/\.(exe|com)$/i.test(binary)) {
     const whereRes = spawnSync('where.exe', [binary], { encoding: 'utf8', windowsHide: true });
     if (!whereRes.error && whereRes.status === 0) {
@@ -1477,11 +1400,18 @@ function resolveSpawnTarget(binary, args) {
   if (cmdPath) {
     try {
       const content = fs.readFileSync(cmdPath, 'utf8');
-      const jsMatch = content.match(/"%(?:dp0%|~dp0%?)\\*([^"\r\n]+\.(?:m?js|cjs))"/i);
+      const jsMatch = content.match(/"%(?:dp0%|~dp0%?)[\\/]*([^"\\/\r\n][^"\r\n]*\.(?:m?js|cjs))"/i);
       if (jsMatch) {
         const scriptPath = path.resolve(path.dirname(cmdPath), jsMatch[1]);
         if (fs.existsSync(scriptPath)) {
           return { command: process.execPath, args: [scriptPath, ...args] };
+        }
+      }
+      const exeWrapMatch = content.match(/"%(?:dp0%|~dp0%?)[\\/]*([^"\\/\r\n][^"\r\n]*\.(?:exe|com))"/i);
+      if (exeWrapMatch) {
+        const exePath = path.resolve(path.dirname(cmdPath), exeWrapMatch[1]);
+        if (fs.existsSync(exePath)) {
+          return { command: exePath, args };
         }
       }
     } catch {
@@ -1620,6 +1550,7 @@ async function executeCodexBackend({
     schemaPath,
     lastMessagePath,
     env: process.env,
+    codexBin,
   });
 
   console.log(
@@ -1740,10 +1671,18 @@ async function executeCodexBackend({
     }
   }
 
-  const effectiveExitCode = idleTimedOut ? 124 : exitCode;
+  const missingTerminalResult = !idleTimedOut && exitCode === 0 && !sawTurnCompleted;
+  const effectiveExitCode = idleTimedOut
+    ? 124
+    : exitCode === 0 && (Boolean(turnError) || missingTerminalResult)
+      ? 1
+      : exitCode;
+  const ok = !idleTimedOut && exitCode === 0 && sawTurnCompleted && !turnError;
   const error = idleTimedOut
     ? `Idle watchdog timeout: no stdout/stderr activity for ${idleTimeoutSec}s`
-    : turnError || (exitCode !== 0 ? stderrTail.trim() || `codex exited with code ${exitCode}` : null);
+    : turnError ||
+      (missingTerminalResult ? 'codex exited 0 without emitting a terminal turn.completed event' : null) ||
+      (exitCode !== 0 ? stderrTail.trim() || `codex exited with code ${exitCode}` : null);
 
   return {
     backend: 'codex',
@@ -1752,7 +1691,7 @@ async function executeCodexBackend({
     sandbox: mode === 'run' ? (dangerouslyBypass ? 'danger-full-access' : sandbox) : 'inherited',
     session_id: capturedSessionId,
     exit_code: effectiveExitCode,
-    ok: !idleTimedOut && exitCode === 0 && !turnError,
+    ok,
     usage,
     error,
     last_message: lastAgentMessage,
@@ -2080,7 +2019,8 @@ async function executeClaudeBackend({
   if (!isReadOnly && userDisallowedTools.length > 0) {
     args.push('--disallowedTools', userDisallowedTools.join(','));
   }
-  if (flags['disable-mcp'] || effectiveCfg.disableMcp) {
+  const disableMcp = flags['enable-mcp'] ? false : Boolean(flags['disable-mcp'] || effectiveCfg.disableMcp);
+  if (disableMcp) {
     args.push('--strict-mcp-config');
   }
   if (flags.ephemeral) {
@@ -4095,7 +4035,8 @@ Cleanup options:
 
 Codex / Claude options:
   --sandbox <mode>                      Override sandbox (read-only|workspace-write|danger-full-access)
-  --disable-mcp                         Disable MCP servers (Codex: --disable plugins + config mcp_servers disabled; Claude: --strict-mcp-config)
+  --disable-mcp                         Disable MCP servers (Codex: --disable plugins + mcp_servers override; Claude: --strict-mcp-config)
+  --enable-mcp                          Re-enable MCP servers when profile sets disableMcp: true
   --dangerously-bypass                  Bypass permission/sandbox checks (not applied in read-only sandbox)
   --ephemeral                           Do not persist session (Codex: --ephemeral; Claude: --no-session-persistence)
   --bare                                Claude-only: pass --bare for minimal deterministic startup
@@ -4155,11 +4096,10 @@ async function main() {
 }
 
 export {
-  parseFirstTomlKeySegment,
-  extractCodexMcpServerNamesFromToml,
   discoverCodexMcpServers,
   buildCodexDisableMcpArgs,
   buildCodexExecArgs,
+  resolveSpawnTarget,
   isCodexTransientReconnectEvent,
   formatCodexEvent,
   formatProgressLinesForLog,
@@ -4168,10 +4108,15 @@ export {
 
 const isDirectRun = (() => {
   if (!process.argv[1]) return false;
+  const realpathFn = fs.realpathSync.native || fs.realpathSync;
   try {
-    return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+    const a = realpathFn(process.argv[1]);
+    const b = realpathFn(__filename);
+    return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
   } catch {
-    return path.resolve(process.argv[1]).toLowerCase() === path.resolve(__filename).toLowerCase();
+    const a = path.resolve(process.argv[1]);
+    const b = path.resolve(__filename);
+    return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
   }
 })();
 

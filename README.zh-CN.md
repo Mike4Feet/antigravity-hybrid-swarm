@@ -86,7 +86,7 @@ cp ~/.gemini/config/plugins/hybrid-swarm/skills/hybrid-swarm/profiles.example.js
   ```
   - **`backend: "antigravity"`（桌面原生内置）**：在 Antigravity 桌面版 Swarm 内直接运行，`model` 同时支持显示名称（如 `"Gemini Carbon (High)"`、`"Gemini Helium (Medium)"`）和模型 ID（如 `"gemini-4-carbon-high"`、`"gemini-4-hydrogen-low"`）。
   - **`backend: "codex"` | `"claude"` | `"agy"`（外部 CLI）**：
-    - `codex`：建议保持 `"disableMcp": true`（`profiles.example.json` 默认开启），在无头执行时禁用 Codex 内置插件 MCP（如 `node_repl` / `cua_repl`）及全局 `config.toml` 中的外部 MCP，确保代码修改走高速原生补丁与 Shell 工具。
+    - `codex`：建议保持 `"disableMcp": true`（`profiles.example.json` 默认开启；单次 CLI 调用可通过 `--enable-mcp` 临时恢复），在无头执行时禁用 Codex 内置插件 MCP（如 `node_repl` / `cua_repl`）及 `config.toml` 中的外部 MCP，确保代码修改走高速原生补丁与 Shell 工具。
     - `claude`：`apiKey` / `baseUrl` 留空时默认使用原生 `claude auth` 登录；也可直接填 `apiKey`（或 `authToken`）与 `baseUrl`（或 `SWARM_CLAUDE_*` 环境变量）走 Anthropic API / 第三方兼容中转。
     - `agy`：填写 `apiKey` 及可选 `baseUrl`（末尾不带 `/v1beta`，或设置 `SWARM_AGY_*` 环境变量）走 Google AI Studio 或第三方 Gemini 兼容中转。
 - **`tasks`（任务路由与容灾规则）**：
