@@ -857,9 +857,6 @@ function renderAgentsTab() {
               </div>
               <div class="agent-model">${escapeHtml(eff?.model || '(未填写模型)')}</div>
             </div>
-            <div class="agent-card-actions">
-              <button class="icon-btn" title="基于此槽位派生 (extends)" data-action="derive-agent" data-agent="${escapeHtml(id)}">派生</button>
-            </div>
           </div>
           <div class="attr-row">${pills.join('')}</div>
           <div class="agent-card-foot">
@@ -964,13 +961,13 @@ function renderAgentDrawer() {
             ${
               backend !== 'antigravity'
                 ? `<label class="form-field full">
-                    <span>继承父槽位 (extends · 可选)</span>
+                    <span>复用已有槽位密钥与设置（extends · 可选）</span>
                     <select data-draft-field="extends">
-                      <option value="">不继承（独立配置）</option>
+                      <option value="">不复用（独立配置）</option>
                       ${parentCandidates
                         .map(
                           ([pid]) =>
-                            `<option value="${escapeHtml(pid)}" ${draft.extends === pid ? 'selected' : ''}>继承自 ${escapeHtml(pid)} (${escapeHtml(resolveAgentEffective(pid)?.model || '')})</option>`
+                            `<option value="${escapeHtml(pid)}" ${draft.extends === pid ? 'selected' : ''}>复用 ${escapeHtml(pid)} (${escapeHtml(resolveAgentEffective(pid)?.model || '')})</option>`
                         )
                         .join('')}
                     </select>
@@ -1534,21 +1531,6 @@ document.addEventListener('click', (e) => {
   }
 
   const action = target.dataset.action;
-  if (action === 'derive-agent') {
-    e.stopPropagation();
-    const aid = target.dataset.agent;
-    const b = getAgentBackend(aid);
-    if (b === 'antigravity') {
-      openNewAgent('antigravity');
-      state.editingAgent.draftId = `${aid}_copy`;
-      state.editingAgent.draft.model = resolveAgentEffective(aid)?.model || '';
-      render();
-    } else {
-      openNewAgent(b, aid);
-    }
-    return;
-  }
-
   switch (action) {
     case 'switch-tab':
       state.tab = target.dataset.tab;
