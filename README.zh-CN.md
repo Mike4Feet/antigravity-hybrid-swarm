@@ -8,7 +8,8 @@
 
 ## 核心特性
 
-- **两层表格驱动配置（`agents` + `tasks`）**：在 `agents` 中统一维护各槽位的 Agent（CLI）与 LLM 模型，在 `tasks` 中配置各阶段（方案编写、只读方案评审、最小测试清单、主力开发、定向测试、测试失败修复、Code Review、审查缺陷修复、上下文压缩、定时监控）的归属。换模型或调整分工只需修改 `profiles.json`。
+- **内置可视化配置面板（Antigravity 原生 MCP App）**：在 Antigravity 左侧边栏或右侧辅助面板 `+` 菜单中直接打开 **Hybrid Swarm**，无需浏览器、零 `npm install`，自动静默探测本机 CLI 与 Codex 本地模型缓存，交互层直接防呆约束所有规则并原子保存 `profiles.json`（自带「使用说明」页签）。
+- **两层表格驱动配置（`agents` + `tasks`）**：在 `agents` 中统一维护各槽位的 Agent（CLI）与 LLM 模型，在 `tasks` 中配置各阶段（方案编写、只读方案评审、最小测试清单、主力开发、定向测试、测试失败修复、Code Review、审查缺陷修复、上下文压缩、定时监控）的归属。换模型或调整分工只需在可视化配置面板保存或直接编辑 `profiles.json`。
 - **有序多 Agent 自动容灾接力（`tasks.<task>.agents: ["agentA", "agentB"]`）**：
   - **启动即故障切换**：若 `agentA` 启动即不可用（如 404、鉴权/配额失败、CLI 未安装），`swarm-worker.mjs` 立即无缝切换到 `agentB`。
   - **中途中断压缩接力**：若 `agentA` 执行到一半中断，自动调用 `tasks.context_compact` 压缩 `agentA` 已完成的进展与当前 Git 修改状态，开启干净新会话交给 `agentB` 继续完成任务。
@@ -101,7 +102,8 @@ cp ~/.gemini/config/plugins/hybrid-swarm/skills/hybrid-swarm/profiles.example.js
   - **Coordinator 模型与原生任务模型解耦**：`profiles.json` 中没有单独的 `coordinator` 字段——**你在 Antigravity 桌面版发起 `/swarm` 时下拉框选中的模型即为 Coordinator**（外部 CLI 的轻量代理壳 Worker 也会继承该模型，因此桌面端选 `Hydrogen` 或 `Helium` 做调度可大幅节省高阶模型配额）。同时，`profiles.json` 中所有 `Antigravity (Native)` 任务仍严格按其配置的 `agents.<槽位>.model` 执行：当该行的目标模型与 Coordinator 自身模型不同时（例如桌面端选 `Hydrogen` 调度，但 `design_plan` / `code_review` 配了 `carbon`），Coordinator 会自动通过 `swarm(action="add", model="<目标模型>")` 派生绑定该模型的原生专职 Worker（如 `architect`、`verifier`、`monitor`），不会用自身模型顶替。（小贴士：`monitor` 建议使用 `"gemini-4-hydrogen-low"` 或 `"Gemini Helium (Medium)"` 等中低推理档位以节省配额。）
   - **多 Agent 容灾数组不可混入 `antigravity` 原生槽位**：`"agents": ["主力", "备用"]` 的故障切换是在 `swarm-worker.mjs`（Node.js 子进程）内自动执行的，Node 脚本无法在内部拉起桌面版原生会话。因此凡配置多个槽位的容灾数组，**所有元素都必须是外部 CLI**（`codex`、`agy`、`claude`）；`backend: "antigravity"` 原生槽位只能作为单元素路由（如 `"agents": ["carbon"]`）。
   - **`tasks.context_compact` 必须使用外部 CLI 槽位**：上下文压缩是在启动下一轮外部 CLI 前由 `swarm-worker.mjs` 同步调用的，`context_compact.agents` 只能配置外部 CLI 槽位（如 `["agy_tester", "sol"]`）。若希望用 Gemini Helium / Hydrogen 做压缩，请通过 `backend: "agy"` 配置而非 `backend: "antigravity"`。
-  - **CLI 专属字段自动忽略**：任务上的 `"continuity"` 与 `"sandbox"` 仅对外部 CLI 任务生效；当任务路由到 `backend: "antigravity"` 原生槽位时会自动安全忽略（保留在 JSON 中不影响运行，后续切回外部 CLI 时自动生效）。
+  - **`tasks.monitor` 必须使用 `antigravity` 原生槽位**：定时监控依赖 Antigravity 内置的 `schedule` 定时器与 `swarm(action="status")` 消息板工具，`monitor.agents` 只能配置 `backend: "antigravity"`。
+  - **CLI 专属字段自动忽略**：任务上的 `"continuity"` 与 `"sandbox"` 仅对外部 CLI 生效（其中 `"sandbox"` 仅作用于 `codex` / `claude`，`agy` 无头模式不读取 `sandbox`）；当任务路由到 `backend: "antigravity"` 原生槽位时会自动安全忽略。
 
 ### 4. 自检配置
 

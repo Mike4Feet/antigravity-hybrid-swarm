@@ -547,6 +547,12 @@ function resolveExecutionPlan({ flags, profilesConfig, prevRun }) {
     };
   });
 
+  if (requestedTask === 'monitor') {
+    throw new Error(
+      `Task "monitor" must run natively inside Antigravity Swarm (requires built-in schedule and swarm tools)—do not invoke swarm-worker.mjs for it.`
+    );
+  }
+
   if (candidates.length === 1 && candidates[0].backend === 'antigravity') {
     throw new Error(
       `Task "${requestedTask || '(direct)'}" routes to agent "${candidates[0].agentName}" (backend=antigravity, model="${candidates[0].effectiveCfg.model}"). This task runs natively inside Antigravity Swarm—do not invoke swarm-worker.mjs for it.`
@@ -3950,6 +3956,12 @@ function cmdDoctor(profilesPath, profilesConfig) {
       );
       taskErrors++;
     }
+    if (taskName === 'monitor' && backends.some((b) => b && b !== 'antigravity')) {
+      console.log(
+        `  - ERROR: task "monitor" must use native antigravity agent only (requires built-in schedule and swarm tools)`
+      );
+      taskErrors++;
+    }
     if (tcfg.continuity !== undefined) {
       const tc = String(tcfg.continuity).toLowerCase();
       if (!VALID_CONTINUITY_MODES.has(tc)) {
@@ -4096,6 +4108,9 @@ async function main() {
 }
 
 export {
+  VALID_CONTINUITY_MODES,
+  resolveAgentConfig,
+  resolveTaskAgentNames,
   discoverCodexMcpServers,
   buildCodexDisableMcpArgs,
   buildCodexExecArgs,

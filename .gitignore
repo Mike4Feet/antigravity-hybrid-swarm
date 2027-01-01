@@ -1,7 +1,9 @@
 # Local private configuration (contains personal API keys, endpoints, and private model slugs)
 skills/*/profiles.json
+skills/*/profiles.json.tmp*
 
-# OS / Editor clutter
+# Build / Editor clutter
+node_modules/
 .DS_Store
 Thumbs.db
 *.tmp
