@@ -16,8 +16,11 @@
 - **智能上下文压缩续接（`contextContinuity: "auto" | "compact" | "resume"`）**：
   - 彻底解决间隔时间久导致缓存过期、或跨模型 / 跨 CLI `resume` 引发的数千万 Token 雪球消耗。
   - 默认 `"auto"` 模式下：同 CLI + 同模型且在 `compactCacheTtlSec`（默认 `300s`）热缓存期内直接走原生 `resume`；一旦缓存过期或跨模型 / 跨 CLI 接力，自动用便宜快速的 `context_compact` 模型（如 Gemini Helium）将前序脉络与实时 Git 状态压缩为精简交接摘要并开启全新会话。
+- **按依赖有序分批开发与严格 `implement` 停机门禁（Done Gate）**：
+  - 对大体量多文件改动，`design_plan` 会拆分为 `2–4` 个按依赖排序且各自可独立编译通过的批次（`Batch 1..N`），在同一 Worktree 中按顺序各自以全新 `run` 执行，避免单轮两千万级累计输入 Token 雪球与推理延迟拉长。
+  - `implement` 执行严格 **Done Gate**：仅运行阶段指令指定的最小编译/静态检查命令，`exit 0` 即刻停机交棒，不越界编写额外自测脚本或编译多套变体（统一交由 `test_regression` 与 `code_review` 负责）。
 - **三外部 CLI 后端协同**：
-  - **Codex CLI（`codex exec` / `codex exec resume`）**：按任务隔离 `read-only` 与 `workspace-write` 沙箱。
+  - **Codex CLI（`codex exec` / `codex exec resume`）**：按任务隔离 `read-only` 与 `workspace-write` 沙箱；支持完整 MCP 隔离（`disableMcp: true` 自动传入 `--disable plugins` 并逐项禁用 `config.toml` 中的 `mcp_servers`，防止模型被 `node_repl` 等全局 REPL 工具劫持而放弃原生补丁编辑），并自动容忍流式网络闪断重连（`Reconnecting... k/N`）。
   - **Claude Code CLI（`claude -p --output-format stream-json --verbose`）**：支持原生 `claude auth` 订阅登录、Anthropic API Key 及第三方兼容中转（`apiKey` / `authToken` / `baseUrl`），支持严格 `read-only` 只读模式。
   - **Antigravity CLI（`agy` 无头 `stream-json`）**：进程级临时 `--settings` 与子进程环境变量注入，独立走 Gemini API Key 或第三方兼容端点，不干扰桌面版 App 登录态，也不修改全局 `~/.gemini/antigravity-cli/settings.json`。
 - **实时进度追踪、0-Token 看门狗与按任务会话清理（`--swarm-id`）**：
@@ -83,6 +86,7 @@ cp ~/.gemini/config/plugins/hybrid-swarm/skills/hybrid-swarm/profiles.example.js
   ```
   - **`backend: "antigravity"`（桌面原生内置）**：在 Antigravity 桌面版 Swarm 内直接运行，`model` 同时支持显示名称（如 `"Gemini Carbon (High)"`、`"Gemini Helium (Medium)"`）和模型 ID（如 `"gemini-4-carbon-high"`、`"gemini-4-hydrogen-low"`）。
   - **`backend: "codex"` | `"claude"` | `"agy"`（外部 CLI）**：
+    - `codex`：建议保持 `"disableMcp": true`（`profiles.example.json` 默认开启），在无头执行时禁用 Codex 内置插件 MCP（如 `node_repl` / `cua_repl`）及全局 `config.toml` 中的外部 MCP，确保代码修改走高速原生补丁与 Shell 工具。
     - `claude`：`apiKey` / `baseUrl` 留空时默认使用原生 `claude auth` 登录；也可直接填 `apiKey`（或 `authToken`）与 `baseUrl`（或 `SWARM_CLAUDE_*` 环境变量）走 Anthropic API / 第三方兼容中转。
     - `agy`：填写 `apiKey` 及可选 `baseUrl`（末尾不带 `/v1beta`，或设置 `SWARM_AGY_*` 环境变量）走 Google AI Studio 或第三方 Gemini 兼容中转。
 - **`tasks`（任务路由与容灾规则）**：

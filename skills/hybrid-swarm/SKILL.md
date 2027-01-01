@@ -9,7 +9,7 @@ description: >-
   solely in `profiles.json` (loaded live via `node swarm-worker.mjs tasks`).
 ---
 
-# Hybrid Swarm Orchestrator (v0.3.4)
+# Hybrid Swarm Orchestrator (v0.3.5)
 
 Orchestrate a full-lifecycle multi-agent pipeline in Antigravity Swarm using
 `profiles.json` as the single live source of truth for models, CLI backends,
@@ -35,11 +35,11 @@ and task routing.
 
 | Task (`--task`) | Inputs & Scope Boundary | Deliverable |
 | :--- | :--- | :--- |
-| `design_plan` | Affected source files, requirements, `AGENTS.md` | Initial `design-plan.md` |
-| `plan_review` | `design-plan.md` + codebase (`read-only`). Owns all architecture, call-site, and binary/IL feasibility checks (including implementation watch-outs) | Structured review findings |
-| `plan_refine` | Initial plan + `plan_review` findings | Finalized `design-plan.md` |
+| `design_plan` | Affected source files, requirements, `AGENTS.md`. Keep **1 batch** for small/medium changes (~`<= 12` files and `<= 600–800` lines); for larger or multi-layer changes, split into **`2–4` dependency-ordered, independently compilable batches** (`Batch 1..N`), each naming its target files and minimal compile/static-check command(s) | Initial `design-plan.md` (ending with `Execution Batches`) |
+| `plan_review` | `design-plan.md` + codebase (`read-only`). Owns all architecture, call-site, binary/IL feasibility, and batch-ordering / independent-compilability checks (including implementation watch-outs) | Structured review findings |
+| `plan_refine` | Initial plan + `plan_review` findings (locking finalized `Execution Batches` and per-batch compile gates) | Finalized `design-plan.md` |
 | `test_design` | **Fresh `run` (`read-only`)**. Read **only** finalized `design-plan.md`, workspace testing `SKILL.md` / `AGENTS.md`, and existing test entrypoints (skip production code and binary/IL re-verification) | Concise `test-design.md` (~80–150 lines) with **only** 3 sections: `1. Minimal Change-Scoped Checks`, `2. Single-Pass Verification Commands`, `3. Explicitly Skipped Full/Broad Suites` |
-| `implement` | Finalized `design-plan.md` in isolated `workspace: "share"` worktree. Implement production code + minimal compile check only | Working production diff in `<WORKTREE>` |
+| `implement` | Assigned batch from finalized `design-plan.md` in isolated `workspace: "share"` worktree. **Done Gate**: implement production code for the assigned batch only, run **only** the prompt-specified minimal compile/static-check command(s), and **stop immediately on `exit 0`** (stage-prompt bounds override broader single-agent verification matrices in repo skills; extra build variants, ad-hoc check scripts, behavioral regression, and full-diff re-audits belong to `test_regression` and `code_review`) | Compiling production diff in `<WORKTREE>` |
 | `test_regression` | `<WORKTREE>` + `test-design.md`. Author the minimal change-scoped tests and execute the single-pass verification commands without patching production code | Pass/fail evidence report |
 | `bug_triage` | `<WORKTREE>` + complex/repeated failure logs (`read-only`) | Root-cause diagnosis (`file:line`, state/order cause) |
 | `fix_test_failure` / `fix_review_defect` | `<WORKTREE>` + failure report, triage notes, or review findings (one active writer in `<WORKTREE>` at a time) | Targeted fix diff ready for `test_regression` |
@@ -53,7 +53,9 @@ and task routing.
      - Whenever Coordinator's active model **differs** from the row's `LLM (Model)` (e.g., Coordinator is `Hydrogen`/`Helium` while the row specifies `Carbon`/`Neon`), or for `monitor`, `bug_triage`, `code_review`, and native `test_regression`, delegate via `swarm(action="add", name="<worker>", model="<row LLM>", ...)` pinned to that row's exact model (`architect` for design/test-design, `verifier` for triage/review, `monitor` for monitoring) and reuse via `@mention`.
    - **External CLI rows (`Codex CLI`, `Claude Code CLI`, `Antigravity CLI (agy)`)**: Delegate through thin Swarm proxy workers (omitting `model` in `swarm(action="add")` so proxies inherit Coordinator's model) calling `swarm-worker.mjs` with `--task <TASK>` only (omit `--agent`; if `ok=false` after automatic failover, pause and report the error to the user).
 2. **JIT Worker Lifecycle**: Spawn each worker only when its stage starts, reuse existing workers via `@mention` on later rounds, and leave completed workers sleeping in `waiting` (0 tokens) until final wrap-up (`kill` only after merging and session cleanup).
-3. **Continuity (`run` vs `resume`)**: Use `run` for the first run of a lineage and always for `test_design`. Use `resume --run <LAST_RUN_ID> --task <TASK>` for follow-up rounds in the same lineage (`swarm-worker.mjs` automatically selects warm-cache resume or `context_compact` handoff).
+3. **Sequential Batches & Continuity (`run` vs `resume`)**:
+   - **Multi-Batch `implement`**: When `design-plan.md` defines `Batch 1..N` (`N > 1`), run them sequentially in the **same `<WORKTREE>`** (reuse the same proxy worker via `@mention`). Execute each `Batch k` as a **fresh `run`** (`<REF_RUN_ID_OR_NONE> = NONE`, never cross-batch `resume`), passing only `Batch k`'s spec, its minimal compile gate, and a 3–5 line summary of completed `Batch 1..k-1`; advance to `test_regression` once after `Batch N` compiles.
+   - **Same-Lineage Follow-ups**: Use `run` for initial stage runs and always for `test_design` and each new `implement` batch. Use `resume --run <LAST_RUN_ID> --task <TASK>` only for follow-up rounds in the same lineage (e.g., `fix_test_failure` / `fix_review_defect`; `swarm-worker.mjs` automatically selects warm-cache resume or `context_compact` handoff).
 4. **Temp Prompts & 4m Heartbeats**: Write UTF-8 prompt files to `$env:TEMP\hybrid-swarm-<WORKER>-<TASK>.md` (outside the repo). Run `swarm-worker.mjs` with `WaitMsBeforeAsync: 5000` and `NotificationTimeoutSeconds: 240`; on a 4m wakeup while still running, check `active --swarm-id <SWARM_ID> --tail 5`, post a short board update without `@mention`, and continue waiting.
 5. **Main-Chat Phase Updates**: At every stage transition (Phase A → Dev → Test → Triage/Fix → Code Review → Final Verified), update `update_steps` and write a concise progress summary to the user in the main chat.
 6. **Session Cleanup Gate**: Run `node $runner cleanup --swarm-id <SWARM_ID>` once the user confirms wrap-up, or after `code_review` posts `VERIFIED` and `<WORKTREE>` is merged/committed (unless the user asked to keep sessions).
@@ -81,11 +83,11 @@ You are the Swarm Monitor. Swarm ID: <SWARM_ID>. Interval: <INTERVAL_SEC>s (defa
 You are External CLI Proxy Worker `<WORKER_NAME>`. Delegate execution via `swarm-worker.mjs` with `--task <TASK_NAME>` (omit `--agent`).
 
 - Swarm ID: `<SWARM_ID>` | Task: `<TASK_NAME>` | CWD: `<TARGET_CWD>` (use `$PWD` when `workspace="share"`)
-- Prior run (`--run`): `<REF_RUN_ID_OR_NONE>` (`run` when `NONE` or `test_design`; `resume --run <REF_RUN_ID>` when continuing)
-- Scope & boundary: `<SCOPE_AND_STAGE_CONTRACT>`
+- Prior run (`--run`): `<REF_RUN_ID_OR_NONE>` (`run` when `NONE`, `test_design`, or a new `implement` batch; `resume --run <REF_RUN_ID>` only when continuing the same lineage)
+- Scope & Done Gate: `<SCOPE_STAGE_CONTRACT_AND_STOP_ON_GREEN_GATE>`
 - Inputs: `<SPEC_OR_ARTIFACT_PATHS>` | Handoff target: `<NEXT_RECIPIENT>`
 
-1. Write a UTF-8 prompt file to `$env:TEMP\hybrid-swarm-<WORKER_NAME>-<TASK_NAME>.md` (outside the repo) following the task's Stage Contract.
+1. Write a UTF-8 prompt file to `$env:TEMP\hybrid-swarm-<WORKER_NAME>-<TASK_NAME>.md` (outside the repo) following the task's Stage Contract and explicit Done Gate (for `implement`: pass only the assigned batch spec, brief completed-batch context if `Batch > 1`, and exact minimal compile/static-check command(s), instructing the CLI to stop immediately once they exit `0`).
 2. Run via `run_command` (`WaitMsBeforeAsync: 5000`, `NotificationTimeoutSeconds: 240`):
    - Initial / `test_design`: `node "$env:USERPROFILE\.gemini\config\plugins\hybrid-swarm\skills\hybrid-swarm\scripts\swarm-worker.mjs" run --task <TASK_NAME> --swarm-id <SWARM_ID> --tag <WORKER_NAME> --cwd "<TARGET_CWD>" --prompt-file "$env:TEMP\hybrid-swarm-<WORKER_NAME>-<TASK_NAME>.md"`
    - Continuation: `node "$env:USERPROFILE\.gemini\config\plugins\hybrid-swarm\skills\hybrid-swarm\scripts\swarm-worker.mjs" resume --run <REF_RUN_ID> --task <TASK_NAME> --swarm-id <SWARM_ID> --tag <WORKER_NAME> --cwd "<TARGET_CWD>" --prompt-file "$env:TEMP\hybrid-swarm-<WORKER_NAME>-<TASK_NAME>.md"`

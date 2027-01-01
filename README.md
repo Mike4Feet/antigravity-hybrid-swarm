@@ -16,8 +16,11 @@ A zero-dependency **Antigravity Plugin** that connects **Antigravity Swarm** wit
 - **Smart Context Compaction (`contextContinuity: "auto" | "compact" | "resume"`)**:
   - Avoids massive cold-cache token spikes when resuming long-idle or cross-model/cross-CLI sessions.
   - In `"auto"` mode (default), warm same-CLI + same-model sessions within `compactCacheTtlSec` (`300s`) use native `resume`, while expired caches or cross-model / cross-CLI handoffs use a lightweight `context_compact` model (such as Gemini Helium / Flash) to distill prior lineage + live Git state into a compact fresh session.
+- **Dependency-Ordered Batching & Strict `implement` Done Gate**:
+  - For large multi-file tasks, `design_plan` splits work into `2–4` dependency-ordered, independently compilable batches (`Batch 1..N`), executed sequentially as fresh `run` invocations in the same worktree to prevent 20M+ cumulative-token context snowballs.
+  - Each `implement` run enforces a strict **Done Gate**: run only the Coordinator-specified minimal compile/static-check command(s) and stop immediately on `exit 0`, leaving behavioral tests and full diff audits to `test_regression` and `code_review`.
 - **Tri-Backend External CLI Support**:
-  - **Codex CLI (`codex exec` / `codex exec resume`)**: Per-task `read-only` vs `workspace-write` sandboxes.
+  - **Codex CLI (`codex exec` / `codex exec resume`)**: Per-task `read-only` vs `workspace-write` sandboxes, full MCP isolation (`disableMcp: true` passes `--disable plugins` and disables configured `mcp_servers` so coding workers use fast native patch/shell tools instead of global REPL MCPs), and automatic recovery from transient stream reconnects (`Reconnecting... k/N`).
   - **Claude Code CLI (`claude -p --output-format stream-json --verbose`)**: Supports native `claude auth` login, Anthropic API keys, or third-party Anthropic-compatible gateways (`apiKey` / `authToken` / `baseUrl`), plus strict `read-only` plan mode.
   - **Antigravity CLI (`agy` headless `stream-json`)**: Ephemeral `--settings` + child `env` isolation for Gemini API keys or Gemini-compatible endpoints without touching Desktop App OAuth or `~/.gemini/antigravity-cli/settings.json`.
 - **Live Progress, 0-Token Watchdog & Isolated Cleanup (`--swarm-id`)**:
@@ -83,6 +86,7 @@ cp ~/.gemini/config/plugins/hybrid-swarm/skills/hybrid-swarm/profiles.example.js
   ```
   - **`backend: "antigravity"` (Desktop Native)**: Runs inside Antigravity Desktop Swarm. `model` accepts either display names (e.g. `"Gemini Carbon (High)"`, `"Gemini Helium (Medium)"`) or model IDs (e.g. `"gemini-4-carbon-high"`, `"gemini-4-hydrogen-low"`).
   - **`backend: "codex"` | `"claude"` | `"agy"` (External CLIs)**:
+    - `codex`: Keep `"disableMcp": true` (default in `profiles.example.json`) to disable bundled plugin MCPs (`node_repl` / `cua_repl`) and user `config.toml` MCP servers during headless coding/review runs.
     - `claude`: Leave `apiKey` / `baseUrl` empty to use native `claude auth` login, or fill `apiKey` (or `authToken`) and `baseUrl` (or `SWARM_CLAUDE_*` env) for Anthropic API / compatible gateways.
     - `agy`: Fill `apiKey` and optional `baseUrl` (without trailing `/v1beta`, or `SWARM_AGY_*` env) for Google AI Studio or Gemini-compatible gateways.
 - **`tasks` (Routing & Failover Rules)**:
