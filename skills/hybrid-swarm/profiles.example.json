@@ -27,6 +27,7 @@
       "trust": true,
       "skipGitRepoCheck": true,
       "subagents": false,
+      "disableMcp": true,
       "idleTimeoutSec": 600
     },
     "sol": {
@@ -38,6 +39,7 @@
       "trust": true,
       "skipGitRepoCheck": true,
       "subagents": false,
+      "disableMcp": true,
       "idleTimeoutSec": 600
     },
     "agy_tester": {

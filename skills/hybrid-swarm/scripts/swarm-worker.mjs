@@ -706,6 +706,220 @@ function formatClaudeToolDetail(name, input) {
   return '';
 }
 
+function parseFirstTomlKeySegment(raw) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s) return null;
+  if (s.startsWith('"')) {
+    const m = s.match(/^"((?:\\.|[^"\\])*)"/);
+    if (!m) return null;
+    try {
+      return JSON.parse(m[0]);
+    } catch {
+      return m[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+    }
+  }
+  if (s.startsWith("'")) {
+    const m = s.match(/^'([^']*)'/);
+    return m ? m[1] : null;
+  }
+  const m = s.match(/^([A-Za-z0-9_-]+)/);
+  return m ? m[1] : null;
+}
+
+function extractCodexMcpServerNamesFromToml(rawToml) {
+  const names = new Set();
+  if (typeof rawToml !== 'string' || !rawToml.trim()) return [];
+  const lines = stripBom(rawToml).split(/\r?\n/);
+  let inMcpServersTable = false;
+  let inAnyTable = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+
+    if (trimmed.startsWith('[[')) {
+      inMcpServersTable = false;
+      inAnyTable = true;
+      continue;
+    }
+
+    const tableMatch = trimmed.match(/^\[\s*([^\]]+?)\s*\]\s*(?:#.*)?$/);
+    if (tableMatch) {
+      const header = tableMatch[1].trim();
+      inAnyTable = true;
+      if (header === 'mcp_servers') {
+        inMcpServersTable = true;
+      } else {
+        inMcpServersTable = false;
+        if (/^mcp_servers\s*\./.test(header)) {
+          const rest = header.replace(/^mcp_servers\s*\.\s*/, '');
+          const seg = parseFirstTomlKeySegment(rest);
+          if (seg) names.add(seg);
+        }
+      }
+      continue;
+    }
+
+    if (inMcpServersTable && trimmed.includes('=')) {
+      const seg = parseFirstTomlKeySegment(trimmed);
+      if (seg) names.add(seg);
+    } else if (!inAnyTable && /^mcp_servers\s*\./.test(trimmed) && trimmed.includes('=')) {
+      const rest = trimmed.replace(/^mcp_servers\s*\.\s*/, '');
+      const seg = parseFirstTomlKeySegment(rest);
+      if (seg) names.add(seg);
+    }
+  }
+
+  return [...names].sort();
+}
+
+function discoverCodexMcpServers(cwd, env = process.env) {
+  const configPaths = [];
+  const codexHome =
+    env && typeof env.CODEX_HOME === 'string' && env.CODEX_HOME.trim()
+      ? path.resolve(expandHome(env.CODEX_HOME.trim()))
+      : path.join(os.homedir(), '.codex');
+  configPaths.push(path.join(codexHome, 'config.toml'));
+
+  if (cwd) {
+    const resolvedCwd = path.resolve(cwd);
+    const homeNorm =
+      process.platform === 'win32' ? path.resolve(os.homedir()).toLowerCase() : path.resolve(os.homedir());
+    const chain = [];
+    let dir = resolvedCwd;
+    let foundGitRoot = false;
+    while (true) {
+      const dirNorm = process.platform === 'win32' ? dir.toLowerCase() : dir;
+      if (dirNorm === homeNorm && dirNorm !== (process.platform === 'win32' ? resolvedCwd.toLowerCase() : resolvedCwd)) {
+        break;
+      }
+      chain.push(dir);
+      if (fs.existsSync(path.join(dir, '.git'))) {
+        foundGitRoot = true;
+        break;
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    const projectDirs = foundGitRoot ? chain.reverse() : [resolvedCwd];
+    for (const d of projectDirs) {
+      configPaths.push(path.join(d, '.codex', 'config.toml'));
+    }
+  }
+
+  const servers = new Set();
+  const seenFiles = new Set();
+  for (const cfgPath of configPaths) {
+    const norm = process.platform === 'win32' ? cfgPath.toLowerCase() : cfgPath;
+    if (seenFiles.has(norm) || !fs.existsSync(cfgPath)) continue;
+    seenFiles.add(norm);
+    try {
+      const raw = fs.readFileSync(cfgPath, 'utf8');
+      for (const name of extractCodexMcpServerNamesFromToml(raw)) {
+        servers.add(name);
+      }
+    } catch {
+      // ignore unreadable config file
+    }
+  }
+
+  return [...servers].sort();
+}
+
+function formatTomlKeySegment(key) {
+  return /^[A-Za-z0-9_-]+$/.test(key) ? key : JSON.stringify(key);
+}
+
+function buildCodexDisableMcpArgs(cwd, env = process.env) {
+  const out = ['--disable', 'plugins'];
+  for (const name of discoverCodexMcpServers(cwd, env)) {
+    out.push('-c', `mcp_servers.${formatTomlKeySegment(name)}.enabled=false`);
+  }
+  return out;
+}
+
+function isCodexTransientReconnectEvent(ev) {
+  if (!ev || ev.type !== 'error' || typeof ev.message !== 'string') return false;
+  return /^Reconnecting\.\.\.\s+\d+\/\d+\b/i.test(ev.message.trim());
+}
+
+function buildCodexExecArgs({
+  mode,
+  flags = {},
+  effectiveCfg = {},
+  sessionId = null,
+  cwd,
+  schemaPath = null,
+  lastMessagePath,
+  env = process.env,
+}) {
+  const model = flags.model || effectiveCfg.model;
+  const effort = flags.effort || effectiveCfg.effort || 'high';
+  const sandbox = flags.sandbox || effectiveCfg.sandbox || 'workspace-write';
+  const approvalPolicy = effectiveCfg.approvalPolicy || 'never';
+  const dangerouslyBypass = Boolean(flags['dangerously-bypass'] || effectiveCfg.dangerouslyBypass);
+  const disableMcp = Boolean(flags['disable-mcp'] || effectiveCfg.disableMcp);
+
+  const args = ['exec'];
+  if (mode === 'resume') {
+    args.push('resume', sessionId);
+  }
+  if (model) args.push('-m', model);
+  if (effort) args.push('--effort', effort);
+
+  if (mode === 'run') {
+    args.push('-C', cwd);
+    if (dangerouslyBypass) {
+      args.push('--dangerously-bypass-approvals-and-sandbox');
+    } else if (sandbox) {
+      args.push('-s', sandbox);
+    }
+    const useSubagents = flags.subagents
+      ? true
+      : flags['no-subagents']
+        ? false
+        : effectiveCfg.subagents;
+    if (useSubagents === false) {
+      args.push('--no-subagents');
+    } else if (useSubagents === true) {
+      args.push('--subagents');
+    }
+  } else if (dangerouslyBypass) {
+    args.push('--dangerously-bypass-approvals-and-sandbox');
+  }
+
+  if (approvalPolicy) {
+    args.push('-c', `approval_policy="${approvalPolicy}"`);
+  }
+  if (disableMcp) {
+    args.push(...buildCodexDisableMcpArgs(cwd, env));
+  }
+  if (effectiveCfg.skipGitRepoCheck !== false) {
+    args.push('--skip-git-repo-check');
+  }
+  if (effectiveCfg.trust !== false) {
+    args.push('--trust');
+  }
+  if (flags.ephemeral) {
+    args.push('--ephemeral');
+  }
+  if (schemaPath) {
+    args.push('--output-schema', schemaPath);
+  }
+  args.push('--json', '-o', lastMessagePath, '-');
+
+  return {
+    args,
+    model,
+    effort,
+    sandbox,
+    dangerouslyBypass,
+    disableMcp,
+  };
+}
+
 function formatProgressLinesForLog(ev, backend) {
   if (!ev || typeof ev !== 'object') return [];
   if (backend === 'agy') {
@@ -794,6 +1008,9 @@ function formatProgressLinesForLog(ev, backend) {
   }
   if (ev.type === 'turn.failed') {
     return [`[error] turn failed: ${truncate(ev.error?.message || JSON.stringify(ev.error || ev), 120)}`];
+  }
+  if (isCodexTransientReconnectEvent(ev)) {
+    return [`[retry] ${truncate(ev.message.trim(), 120)}`];
   }
   if (ev.type === 'error') {
     return [`[error] ${truncate(ev.message || JSON.stringify(ev), 120)}`];
@@ -1089,6 +1306,9 @@ function formatCodexEvent(ev) {
     const msg = ev.error?.message || JSON.stringify(ev.error || ev);
     return `[codex][error] turn failed: ${msg}`;
   }
+  if (isCodexTransientReconnectEvent(ev)) {
+    return `[codex][retry] ${ev.message.trim()}`;
+  }
   if (ev.type === 'error') {
     const msg = ev.message || JSON.stringify(ev);
     return `[codex][error] ${msg}`;
@@ -1227,6 +1447,9 @@ function resolveIdleTimeoutSec(flags, effectiveCfg, profilesConfig) {
 }
 
 function resolveSpawnTarget(binary, args) {
+  if (/\.(?:m?js|cjs)$/i.test(binary) && fs.existsSync(binary)) {
+    return { command: process.execPath, args: [path.resolve(binary), ...args] };
+  }
   if (process.platform !== 'win32') {
     return { command: binary, args };
   }
@@ -1254,7 +1477,7 @@ function resolveSpawnTarget(binary, args) {
   if (cmdPath) {
     try {
       const content = fs.readFileSync(cmdPath, 'utf8');
-      const jsMatch = content.match(/"%(?:dp0|~dp0)%\\([^"\r\n]+\.(?:m?js|cjs))"/i);
+      const jsMatch = content.match(/"%(?:dp0%|~dp0%?)\\*([^"\r\n]+\.(?:m?js|cjs))"/i);
       if (jsMatch) {
         const scriptPath = path.resolve(path.dirname(cmdPath), jsMatch[1]);
         if (fs.existsSync(scriptPath)) {
@@ -1387,64 +1610,20 @@ async function executeCodexBackend({
   idleTimeoutSec,
   startedAtIso,
 }) {
-  const model = flags.model || effectiveCfg.model;
-  const effort = flags.effort || effectiveCfg.effort || 'high';
-  const sandbox = flags.sandbox || effectiveCfg.sandbox || 'workspace-write';
-  const approvalPolicy = effectiveCfg.approvalPolicy || 'never';
-  const dangerouslyBypass = Boolean(flags['dangerously-bypass'] || effectiveCfg.dangerouslyBypass);
-  const disableMcp = Boolean(flags['disable-mcp'] || effectiveCfg.disableMcp);
   const codexBin = profilesConfig.binaries?.codex || 'codex';
-
-  const args = ['exec'];
-  if (mode === 'resume') {
-    args.push('resume', sessionId);
-  }
-  if (model) args.push('-m', model);
-  if (effort) args.push('--effort', effort);
-
-  if (mode === 'run') {
-    args.push('-C', cwd);
-    if (dangerouslyBypass) {
-      args.push('--dangerously-bypass-approvals-and-sandbox');
-    } else if (sandbox) {
-      args.push('-s', sandbox);
-    }
-    const useSubagents = flags.subagents
-      ? true
-      : flags['no-subagents']
-        ? false
-        : effectiveCfg.subagents;
-    if (useSubagents === false) {
-      args.push('--no-subagents');
-    } else if (useSubagents === true) {
-      args.push('--subagents');
-    }
-  } else if (dangerouslyBypass) {
-    args.push('--dangerously-bypass-approvals-and-sandbox');
-  }
-
-  if (approvalPolicy) {
-    args.push('-c', `approval_policy="${approvalPolicy}"`);
-  }
-  if (disableMcp) {
-    args.push('-c', 'mcp_servers={}');
-  }
-  if (effectiveCfg.skipGitRepoCheck !== false) {
-    args.push('--skip-git-repo-check');
-  }
-  if (effectiveCfg.trust !== false) {
-    args.push('--trust');
-  }
-  if (flags.ephemeral) {
-    args.push('--ephemeral');
-  }
-  if (schemaPath) {
-    args.push('--output-schema', schemaPath);
-  }
-  args.push('--json', '-o', lastMessagePath, '-');
+  const { args, model, effort, sandbox, dangerouslyBypass, disableMcp } = buildCodexExecArgs({
+    mode,
+    flags,
+    effectiveCfg,
+    sessionId,
+    cwd,
+    schemaPath,
+    lastMessagePath,
+    env: process.env,
+  });
 
   console.log(
-    `[swarm-worker] start run_id=${runId} task=${taskName || '(direct)'} agent=${agentName} backend=codex mode=${mode} model=${model} effort=${effort} sandbox=${mode === 'run' ? (dangerouslyBypass ? 'danger-full-access' : sandbox) : 'inherited'} idle_timeout=${idleTimeoutSec}s cwd=${cwd}`
+    `[swarm-worker] start run_id=${runId} task=${taskName || '(direct)'} agent=${agentName} backend=codex mode=${mode} model=${model} effort=${effort} sandbox=${mode === 'run' ? (dangerouslyBypass ? 'danger-full-access' : sandbox) : 'inherited'} disable_mcp=${disableMcp} idle_timeout=${idleTimeoutSec}s cwd=${cwd}`
   );
   if (prevRun) {
     console.log(`[swarm-worker] resuming parent_run=${prevRun.run_id} session=${sessionId}`);
@@ -1454,6 +1633,8 @@ async function executeCodexBackend({
   let usage = null;
   let lastAgentMessage = '';
   let turnError = null;
+  let sawTurnCompleted = false;
+  let lastReconnectWarning = null;
 
   const runningMeta = {
     run_id: runId,
@@ -1507,22 +1688,41 @@ async function executeCodexBackend({
           status: 'running',
         });
       }
+      if (ev.type === 'turn.started') {
+        sawTurnCompleted = false;
+      }
       if (ev.type === 'item.completed' && ev.item?.type === 'agent_message' && ev.item.text) {
         lastAgentMessage = ev.item.text;
       }
-      if (ev.type === 'turn.completed' && ev.usage) {
-        usage = ev.usage;
+      if (ev.type === 'turn.completed') {
+        sawTurnCompleted = true;
+        lastReconnectWarning = null;
+        if (ev.usage) {
+          usage = ev.usage;
+        }
       }
       if (ev.type === 'turn.failed') {
         turnError = ev.error?.message || JSON.stringify(ev.error || ev);
+        sawTurnCompleted = false;
       }
-      if (ev.type === 'error' && !turnError) {
-        turnError = ev.message || JSON.stringify(ev);
+      if (ev.type === 'error') {
+        if (isCodexTransientReconnectEvent(ev)) {
+          lastReconnectWarning = ev.message.trim();
+        } else {
+          if (!turnError) {
+            turnError = ev.message || JSON.stringify(ev);
+          }
+          sawTurnCompleted = false;
+        }
       }
       const line = formatCodexEvent(ev);
       if (line) console.log(line);
     },
   });
+
+  if (!turnError && lastReconnectWarning && (!sawTurnCompleted || exitCode !== 0)) {
+    turnError = lastReconnectWarning;
+  }
 
   if (fs.existsSync(lastMessagePath)) {
     const fileMsg = fs.readFileSync(lastMessagePath, 'utf8').trim();
@@ -3141,6 +3341,7 @@ function cmdProfiles(profilesPath, profilesConfig) {
       console.log(`    sandbox:        ${cfg.sandbox}`);
       console.log(`    approvalPolicy: ${cfg.approvalPolicy}`);
       console.log(`    subagents:      ${cfg.subagents}`);
+      console.log(`    disableMcp:     ${Boolean(cfg.disableMcp)}`);
       console.log(`    idleTimeoutSec: ${cfg.idleTimeoutSec ?? profilesConfig.defaultIdleTimeoutSec ?? 600}`);
     } else if (cfg.backend === 'claude') {
       const auth = resolveClaudeAuth({}, cfg);
@@ -3894,7 +4095,7 @@ Cleanup options:
 
 Codex / Claude options:
   --sandbox <mode>                      Override sandbox (read-only|workspace-write|danger-full-access)
-  --disable-mcp                         Disable MCP servers (Codex: mcp_servers={}; Claude: --strict-mcp-config)
+  --disable-mcp                         Disable MCP servers (Codex: --disable plugins + config mcp_servers disabled; Claude: --strict-mcp-config)
   --dangerously-bypass                  Bypass permission/sandbox checks (not applied in read-only sandbox)
   --ephemeral                           Do not persist session (Codex: --ephemeral; Claude: --no-session-persistence)
   --bare                                Claude-only: pass --bare for minimal deterministic startup
@@ -3953,7 +4154,30 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(`[swarm-worker] FATAL: ${err.message}`);
-  process.exit(1);
-});
+export {
+  parseFirstTomlKeySegment,
+  extractCodexMcpServerNamesFromToml,
+  discoverCodexMcpServers,
+  buildCodexDisableMcpArgs,
+  buildCodexExecArgs,
+  isCodexTransientReconnectEvent,
+  formatCodexEvent,
+  formatProgressLinesForLog,
+  executeCodexBackend,
+};
+
+const isDirectRun = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+  } catch {
+    return path.resolve(process.argv[1]).toLowerCase() === path.resolve(__filename).toLowerCase();
+  }
+})();
+
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error(`[swarm-worker] FATAL: ${err.message}`);
+    process.exit(1);
+  });
+}
