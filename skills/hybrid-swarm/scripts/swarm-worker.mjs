@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * swarm-worker.mjs (v0.3.5)
+ * swarm-worker.mjs (v0.4.0)
  *
  * Zero-dependency tri-backend runner with two-layer (`agents` + `tasks`) routing,
  * ordered multi-agent failover (`tasks.<task>.agents: [agentA, agentB]`), and

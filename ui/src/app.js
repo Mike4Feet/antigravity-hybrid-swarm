@@ -1862,7 +1862,7 @@ document.addEventListener('input', (e) => {
 async function boot() {
   render();
   try {
-    mcpApp = new App({ name: 'Hybrid Swarm Config', version: '0.3.5' }, {});
+    mcpApp = new App({ name: 'Hybrid Swarm Config', version: '0.4.0' }, {});
     let initialLoaded = false;
     mcpApp.ontoolresult = () => {
       if (state.mcpConnected && initialLoaded && !state.dirty) {

@@ -388,7 +388,7 @@ function handleRequest(req) {
         },
         serverInfo: {
           name: 'hybrid-swarm-config',
-          version: '0.3.5',
+          version: '0.4.0',
         },
       });
       return;
