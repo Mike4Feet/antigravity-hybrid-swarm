@@ -51,6 +51,13 @@ const PHASE_ORDER = [
   { id: 'ops', label: '运维与基础 Ops', accent: 'var(--phase-ops)' },
 ];
 
+const AGENT_GROUPS = [
+  { id: 'antigravity', label: 'Antigravity 桌面原生', accent: '#818cf8' },
+  { id: 'codex', label: 'Codex CLI', accent: '#34d399' },
+  { id: 'agy', label: 'Antigravity CLI (agy)', accent: '#38bdf8' },
+  { id: 'claude', label: 'Claude Code CLI', accent: '#fb923c' },
+];
+
 const TASK_TITLES = {
   design_plan: '方案编写',
   plan_review: '只读方案评审',
@@ -66,9 +73,103 @@ const TASK_TITLES = {
   monitor: '定时健康监控',
 };
 
-const READONLY_STAGE_TASKS = new Set(['plan_review', 'test_design', 'bug_triage', 'code_review']);
+const READONLY_STAGE_TASKS = new Set(['plan_review', 'bug_triage', 'code_review']);
+const DESIGN_DOC_TASKS = new Set(['design_plan', 'plan_refine', 'test_design']);
 const WRITE_STAGE_TASKS = new Set(['implement', 'test_regression', 'fix_test_failure', 'fix_review_defect']);
-const RESUME_CAPABLE_TASKS = new Set(['test_design', 'test_regression', 'fix_test_failure', 'fix_review_defect']);
+
+const HELP_COPY = {
+  env: {
+    title: '本机环境探测',
+    body: '打开面板时自动探测本机 CLI 版本、Codex 模型缓存及环境变量；不可用组合会在下拉框中自动置灰拦截。',
+  },
+  continuity: {
+    title: '全局续接策略',
+    body: '仅在同链路多轮 <code>resume</code>（如修复测试/评审缺陷）时生效；新开任务或分批 <code>implement</code> 默认独立会话。桌面发起 <code>/swarm</code> 时顶部选中的模型自动担任 Coordinator。',
+  },
+  ttl: {
+    title: '热缓存 TTL（秒）',
+    body: '同 CLI + 同模型且距上轮结束 ≤ TTL 时，Prompt Cache 仍然有效，直接原生 <code>resume</code> 省时省费。',
+  },
+  min_tokens: {
+    title: '最小压缩阈值（tokens）',
+    body: '缓存已过期（> TTL）但上一轮真实单次上下文 < 阈值时，直接原生 <code>resume</code> 不做无谓压缩；达到阈值或无法测得时再走 <code>context_compact</code>。设为 <code>0</code> 表示超时即压缩。',
+  },
+  native_lock: {
+    title: '原生单选限制',
+    body: '桌面原生会话由 Antigravity 控制面调度，不经过 <code>swarm-worker.mjs</code> 进程，因此不可与外部 CLI 混排在多 Agent 容灾链中。',
+  },
+  monitor_lock: {
+    title: 'monitor 仅限原生',
+    body: '定时巡检必须使用桌面内置的 <code>schedule</code> 定时器与 <code>swarm(action="status")</code> 消息板工具，外部 CLI 无此能力。',
+  },
+  compactor_readonly: {
+    title: '内置只读压缩器',
+    body: '<code>context_compact</code> 在 <code>swarm-worker.mjs</code> 子进程内同步执行，仅支持外部 CLI，且内部硬编码只读与零工具执行。',
+  },
+  readonly_lock: {
+    title: '纯审查/排查只读锁定',
+    body: '方案评审、BUG 定位与 Code Review 锁定 <code>read-only</code> 沙箱，防止误改代码；报告内容仍完整输出到 <code>last_message.txt</code>，不受长度限制。',
+  },
+  agy_readonly: {
+    title: 'agy 无头只读说明',
+    body: 'Antigravity CLI (<code>agy</code>) 无头模式不支持 <code>sandbox</code> 参数，只读阶段依赖提示词约束不改仓库。',
+  },
+  agy_headless: {
+    title: 'agy 无头模式',
+    body: 'Antigravity CLI (<code>agy</code>) 通过 <code>stream-json</code> 无头运行，不使用 <code>sandbox</code> 字段。',
+  },
+  sandbox_field: {
+    title: '沙箱模式（Sandbox）',
+    body: '<code>read-only</code> 不改仓库（方案/清单直接输出到回复）；<code>workspace-write</code> 允许写当前 Worktree（写入角色禁用 <code>read-only</code>）；<code>danger-full-access</code> 完全放开。',
+  },
+  extends_field: {
+    title: '复用父槽位配置 (extends)',
+    body: '可选：继承同后端另一个槽位的 API Key、Base URL 与默认参数，仅需单独填写新的模型名（model）。',
+  },
+  idle_timeout: {
+    title: '静默超时（秒）',
+    body: '子进程持续无任何 stdout/stderr 输出超过该秒数时，Watchdog 会强制终止并报错（设为 <code>0</code> 关闭）。',
+  },
+  codex_disable_mcp: {
+    title: '禁用插件与全局 MCP',
+    body: '推荐开启：自动屏蔽 <code>node_repl</code> 等全局插件与 MCP，强制走高速原生补丁编辑（单次 CLI 调试可用 <code>--enable-mcp</code> 恢复）。',
+  },
+  codex_subagents: {
+    title: '允许 Codex 内部子代理',
+    body: '推荐关闭：由 Hybrid Swarm 统一编排阶段、上下文和成本，避免 Codex 内部再递归开子任务。',
+  },
+  agy_api_key: {
+    title: 'agy API Key',
+    body: '可选：留空时自动读取环境变量 <code>SWARM_AGY_API_KEY</code> 或 <code>GEMINI_API_KEY</code>；保存后仅写入本地 <code>profiles.json</code>。',
+  },
+  agy_base_url: {
+    title: 'agy Base URL',
+    body: '可选：第三方兼容中转地址（末尾无需加 <code>/v1beta</code>）；留空使用官方 Gemini API。',
+  },
+  claude_auth_key: {
+    title: 'Claude 鉴权密钥',
+    body: '留空时将尝试继承父槽位或读取环境变量 <code>SWARM_CLAUDE_*</code> / <code>ANTHROPIC_*</code>。',
+  },
+  claude_base_url: {
+    title: 'Claude Base URL',
+    body: '可选：第三方兼容中转端点地址；留空使用官方 Anthropic API。',
+  },
+  claude_skip_perms: {
+    title: '无头自动放行写权限',
+    body: '仅在开发/测试/修复等写入任务生效；只读评审任务仍自动锁定 <code>plan</code> 模式并禁用写工具。',
+  },
+  claude_disable_mcp: {
+    title: '禁用外部 MCP',
+    body: '透传 <code>--strict-mcp-config</code>，加速无头启动并避免误触无关 MCP 工具。',
+  },
+};
+
+function helpDot(helpKey, custom = null) {
+  if (custom) {
+    return `<button type="button" class="help-dot" data-action="toggle-help" data-help-title="${escapeHtml(custom.title)}" data-help-body="${escapeHtml(custom.body)}" aria-label="查看说明">?</button>`;
+  }
+  return `<button type="button" class="help-dot" data-action="toggle-help" data-help-key="${escapeHtml(helpKey)}" aria-label="查看说明">?</button>`;
+}
 
 const NATIVE_MODEL_PRESETS = [
   'Gemini Carbon (High)',
@@ -89,6 +190,7 @@ const FALLBACK_CONFIG = {
   defaultIdleTimeoutSec: 600,
   contextContinuity: 'auto',
   compactCacheTtlSec: 300,
+  compactMinTokens: 40000,
   binaries: { codex: 'codex', agy: 'agy', claude: 'claude' },
   agents: {
     neon: { backend: 'antigravity', model: 'Gemini Neon (High)' },
@@ -122,7 +224,7 @@ const FALLBACK_CONFIG = {
     design_plan: { agents: ['neon'], phase: 'design', description: '总体与详细设计方案编写' },
     plan_review: { agents: ['astra'], phase: 'design', sandbox: 'read-only', description: '只读方案与可行性评审' },
     plan_refine: { agents: ['neon'], phase: 'design', description: '吸收评审意见定稿' },
-    test_design: { agents: ['neon'], phase: 'design', continuity: 'fresh', sandbox: 'read-only', description: '输出最小变更测试清单' },
+    test_design: { agents: ['neon'], phase: 'design', sandbox: 'read-only', description: '输出最小变更测试清单' },
     implement: { agents: ['astra', 'sol'], phase: 'dev', sandbox: 'workspace-write', description: '主力生产代码开发' },
     test_regression: { agents: ['sol'], phase: 'verify', description: '定向测试补充与执行' },
     bug_triage: { agents: ['neon'], phase: 'verify', sandbox: 'read-only', description: '复杂失败只读根因定位' },
@@ -156,7 +258,7 @@ const state = {
   config: structuredClone(FALLBACK_CONFIG),
   editingAgent: null, // { originalId, draftId, draft, claudeAuthMode, showKey }
   addingBackupTask: null,
-  continuityEditTask: null,
+  activePopover: null, // { key, title, body, anchorEl }
   maskSecretsInJson: true,
   dirty: false,
   toast: null,
@@ -314,27 +416,27 @@ function getAllConfigErrors() {
 
 function buildCleanProfilesJson() {
   const out = structuredClone(state.config);
+  if (out.compactMinTokens === undefined) {
+    out.compactMinTokens = 40000;
+  }
   for (const [tid, tcfg] of Object.entries(out.tasks || {})) {
     const list = getTaskAgents(tcfg);
     tcfg.agents = list;
     delete tcfg.agent;
+    delete tcfg.continuity;
 
     const backends = list.map((a) => getAgentBackend(a, out.agents));
     const hasSandboxBackend = backends.some((b) => BACKEND_META[b]?.supportsSandbox);
 
     if (tid === 'monitor') {
       delete tcfg.sandbox;
-      delete tcfg.continuity;
     } else if (tid === compactorTaskName()) {
       tcfg.sandbox = 'read-only';
-      delete tcfg.continuity;
     } else if (!hasSandboxBackend) {
       delete tcfg.sandbox;
-      if (!backends.some((b) => BACKEND_META[b]?.isExternal)) {
-        // Native-only task: keep continuity only if user explicitly kept it, otherwise drop
-        if (!tcfg.continuity) delete tcfg.continuity;
-      }
     } else if (READONLY_STAGE_TASKS.has(tid)) {
+      tcfg.sandbox = 'read-only';
+    } else if (DESIGN_DOC_TASKS.has(tid) && !tcfg.sandbox) {
       tcfg.sandbox = 'read-only';
     } else if (WRITE_STAGE_TASKS.has(tid) && tcfg.sandbox === 'read-only') {
       tcfg.sandbox = 'workspace-write';
@@ -437,13 +539,12 @@ function renderEnvStrip() {
   return `
     <div class="env-strip">
       <div class="env-strip-left">
-        <span class="env-title">本机环境</span>
-        ${pill(true, 'Antigravity 原生', '就绪')}
+        <span class="env-title">本机环境 ${helpDot('env')}</span>
+        ${pill(true, '原生', '就绪')}
         ${pill(e.codex?.installed, 'Codex', codexDetail)}
         ${pill(e.agy?.installed, 'agy', e.agy?.installed ? e.agy.version : '未安装')}
         ${pill(e.claude?.installed, 'Claude', e.claude?.installed ? e.claude.version : '未安装')}
       </div>
-      <span class="env-hint">打开即自动探测 · 规则由交互层实时约束</span>
     </div>
   `;
 }
@@ -458,14 +559,11 @@ function renderHeader() {
     <header class="topbar">
       <div class="brand">
         <div class="brand-logo" aria-hidden="true">HS</div>
-        <div>
-          <div class="brand-row">
-            <span class="brand-title">Hybrid Swarm</span>
-            <span class="file-chip ${state.hasProfilesFile ? 'live' : 'new'}">
-              ${state.hasProfilesFile ? 'profiles.json' : '新建 profiles.json'}
-            </span>
-          </div>
-          <div class="brand-sub">多 Agent 模型池与流水线角色编排</div>
+        <div class="brand-row">
+          <span class="brand-title">Hybrid Swarm</span>
+          <span class="file-chip ${state.hasProfilesFile ? 'live' : 'new'}">
+            ${state.hasProfilesFile ? 'profiles.json' : '新建配置'}
+          </span>
         </div>
       </div>
 
@@ -555,17 +653,18 @@ function renderAgentOptionList({
 function renderTasksTab() {
   const continuity = state.config.contextContinuity || 'auto';
   const ttl = state.config.compactCacheTtlSec ?? 300;
+  const minTokens = state.config.compactMinTokens ?? 40000;
   const compName = compactorTaskName();
 
   const continuityBar = `
     <section class="continuity-bar">
       <div class="continuity-left">
-        <span class="field-label">全局续接策略</span>
+        <span class="field-label">续接策略 ${helpDot('continuity')}</span>
         <div class="seg-group">
           ${[
-            ['auto', 'auto 智能'],
-            ['compact', 'compact 始终压缩'],
-            ['resume', 'resume 同 CLI 续接'],
+            ['auto', '自动 (auto)'],
+            ['compact', '始终压缩'],
+            ['resume', '原会话续接'],
           ]
             .map(
               ([val, lbl]) =>
@@ -575,12 +674,20 @@ function renderTasksTab() {
         </div>
         ${
           continuity === 'auto'
-            ? `<label class="inline-num"><span>热缓存 TTL</span><input type="number" min="0" max="3600" step="30" value="${escapeHtml(ttl)}" data-action="set-ttl" /><span>秒</span></label>`
+            ? `<label class="inline-num">
+                <span>热缓存</span>
+                <input type="number" min="0" max="3600" step="30" value="${escapeHtml(ttl)}" data-action="set-ttl" />
+                <span>秒</span>
+                ${helpDot('ttl')}
+              </label>
+              <label class="inline-num">
+                <span>压缩阈值</span>
+                <input type="number" class="num-wide" min="0" max="1000000" step="5000" value="${escapeHtml(minTokens)}" data-action="set-min-tokens" />
+                <span>tokens</span>
+                ${helpDot('min_tokens')}
+              </label>`
             : ''
         }
-      </div>
-      <div class="continuity-tip">
-        仅作用于多轮 <code>resume</code> 续接（如修复失败）；发起 <code>/swarm</code> 时桌面端顶部模型担任 Coordinator。
       </div>
     </section>
   `;
@@ -631,14 +738,14 @@ function renderTasksTab() {
         let failoverControlHtml = '';
         if (isMonitor) {
           failoverControlHtml = `
-            <span class="rule-lock-badge" title="monitor 必须使用桌面原生 Agent（依赖内置 schedule 与 swarm 工具）">
-              🔒 原生专属
+            <span class="rule-lock-badge">
+              🔒 原生专属 ${helpDot('monitor_lock')}
             </span>
           `;
         } else if (!primaryIsExternal) {
           failoverControlHtml = `
-            <span class="rule-lock-badge" title="桌面原生会话由 Antigravity 控制面调度，不经过 swarm-worker.mjs 进程，不可与外部 CLI 混排容灾">
-              🔒 原生单选 · 不可混排容灾
+            <span class="rule-lock-badge">
+              🔒 单选 ${helpDot('native_lock')}
             </span>
           `;
         } else if (state.addingBackupTask === taskId) {
@@ -661,19 +768,19 @@ function renderTasksTab() {
               class="btn-add-backup"
               data-action="open-backup"
               data-task="${escapeHtml(taskId)}"
-              ${remainingExternal.length === 0 ? 'disabled title="已无更多可选的外部 CLI 槽位"' : 'title="添加外部 CLI 容灾备用（自动过滤原生槽位）"'}
+              ${remainingExternal.length === 0 ? 'disabled title="已无更多可选的外部 CLI 槽位"' : 'title="添加外部 CLI 容灾备用"'}
             >
               + 容灾备用
             </button>
           `;
         }
 
-        // Right-side task options: clean, zero redundant controls
+        // Right-side task options: clean, compact, zero redundant controls
         const optsParts = [];
         if (isMonitor) {
           optsParts.push(`
             <label class="mini-field">
-              <span>巡检间隔</span>
+              <span>间隔</span>
               <div class="input-suffix">
                 <input type="number" min="60" max="1800" step="30" value="${escapeHtml(tcfg.intervalSec ?? 300)}" data-action="task-interval" data-task="${escapeHtml(taskId)}" />
                 <span>s</span>
@@ -681,61 +788,41 @@ function renderTasksTab() {
             </label>
           `);
         } else if (isCompactor) {
-          optsParts.push('<span class="status-badge">内置只读</span>');
+          optsParts.push(`<span class="status-badge">只读 ${helpDot('compactor_readonly')}</span>`);
         } else if (!primaryIsExternal) {
           optsParts.push('<span class="muted-note">桌面原生</span>');
         } else if (!hasSandboxBackend) {
           optsParts.push(
             allAgy && isReadonlyStage
-              ? '<span class="status-badge warn" title="Antigravity CLI (agy) 无头模式不支持 read-only 沙箱，仅靠提示词约束只读">agy 无头 · 提示词只读</span>'
-              : '<span class="status-badge" title="Antigravity CLI (agy) 不使用 sandbox 参数">agy 无头模式</span>'
+              ? `<span class="status-badge warn">agy 只读 ${helpDot('agy_readonly')}</span>`
+              : `<span class="status-badge">agy 无头 ${helpDot('agy_headless')}</span>`
           );
         } else if (isReadonlyStage) {
-          optsParts.push('<span class="status-badge lock" title="只读评审/定界阶段锁定 read-only 沙箱">🔒 read-only</span>');
+          optsParts.push(`<span class="status-badge lock">🔒 read-only ${helpDot('readonly_lock')}</span>`);
         } else {
-          const curSb = tcfg.sandbox || primaryEff?.sandbox || 'workspace-write';
+          const defaultSb = DESIGN_DOC_TASKS.has(taskId) ? 'read-only' : primaryEff?.sandbox || 'workspace-write';
+          const curSb = tcfg.sandbox || defaultSb;
           optsParts.push(`
             <label class="mini-field">
               <span>沙箱</span>
               <select class="select-mini" data-action="task-sandbox" data-task="${escapeHtml(taskId)}">
-                <option value="read-only" ${curSb === 'read-only' ? 'selected' : ''} ${isWriteStage ? 'disabled' : ''}>read-only${isWriteStage ? '（写入阶段不可用）' : ''}</option>
+                <option value="read-only" ${curSb === 'read-only' ? 'selected' : ''} ${isWriteStage ? 'disabled' : ''}>read-only${isWriteStage ? '（禁用）' : ''}</option>
                 <option value="workspace-write" ${curSb === 'workspace-write' ? 'selected' : ''}>workspace-write</option>
                 <option value="danger-full-access" ${curSb === 'danger-full-access' ? 'selected' : ''}>full-access</option>
               </select>
+              ${helpDot('sandbox_field')}
             </label>
           `);
         }
 
-        // Optional advanced continuity override (only shown when already overridden or toggled via gear)
-        if (primaryIsExternal && !isCompactor && !isMonitor) {
-          if (state.continuityEditTask === taskId) {
-            const curCont = tcfg.continuity || '';
-            optsParts.push(`
-              <select class="select-mini" data-action="task-continuity" data-task="${escapeHtml(taskId)}" title="单任务续接覆盖（留空跟随顶部全局策略）">
-                <option value="" ${curCont === '' ? 'selected' : ''}>跟随全局 (${escapeHtml(continuity)})</option>
-                <option value="fresh" ${curCont === 'fresh' ? 'selected' : ''}>覆盖: fresh</option>
-                <option value="auto" ${curCont === 'auto' ? 'selected' : ''}>覆盖: auto</option>
-                <option value="compact" ${curCont === 'compact' ? 'selected' : ''}>覆盖: compact</option>
-                <option value="resume" ${curCont === 'resume' ? 'selected' : ''}>覆盖: resume</option>
-              </select>
-            `);
-          } else if (tcfg.continuity) {
-            optsParts.push(`
-              <span class="override-pill" title="该角色单独覆盖了全局续接策略">
-                续接:${escapeHtml(tcfg.continuity)}
-                <button class="chip-x" title="恢复跟随全局" data-action="clear-task-continuity" data-task="${escapeHtml(taskId)}">×</button>
-              </span>
-            `);
-          } else if (RESUME_CAPABLE_TASKS.has(taskId)) {
-            optsParts.push(
-              `<button class="gear-btn" title="高级：为此角色单独覆盖续接策略（默认跟随顶部全局策略）" data-action="open-continuity-override" data-task="${escapeHtml(taskId)}">⚙</button>`
-            );
-          }
-        }
-
         const ruleBadges = [];
-        if (isMonitor) ruleBadges.push('<span class="rule-pill native">仅限原生</span>');
-        if (isCompactor) ruleBadges.push('<span class="rule-pill ext">仅限外部 CLI</span>');
+        if (isCompactor) ruleBadges.push('<span class="rule-pill ext">外部 CLI</span>');
+        const taskHelpBtn = tcfg.description
+          ? helpDot('', {
+              title: `${TASK_TITLES[taskId] || taskId} (${taskId})`,
+              body: escapeHtml(tcfg.description),
+            })
+          : '';
 
         return `
           <div class="task-row">
@@ -744,8 +831,8 @@ function renderTasksTab() {
                 <span class="task-name">${escapeHtml(TASK_TITLES[taskId] || taskId)}</span>
                 <code class="task-id">${escapeHtml(taskId)}</code>
                 ${ruleBadges.join('')}
+                ${taskHelpBtn}
               </div>
-              <div class="task-desc">${escapeHtml(tcfg.description || '')}</div>
             </div>
 
             <div class="task-chain">
@@ -795,6 +882,66 @@ function renderTasksTab() {
   `;
 }
 
+function renderAgentCard(id, raw, cachedCodexSet) {
+  const eff = resolveAgentEffective(id);
+  const backend = eff?.backend || 'antigravity';
+  const meta = BACKEND_META[backend] || BACKEND_META.antigravity;
+  const usedTasks = getTasksUsingAgent(id);
+  const isSelected = state.editingAgent?.originalId === id;
+
+  const pills = [];
+  if (raw.extends) pills.push(`<span class="attr-pill">继承 ${escapeHtml(raw.extends)}</span>`);
+  if (backend !== 'antigravity' && eff?.effort) pills.push(`<span class="attr-pill">effort: ${escapeHtml(eff.effort)}</span>`);
+
+  if (backend === 'codex') {
+    if (eff?.disableMcp === true) pills.push('<span class="attr-pill good">MCP 隔离</span>');
+    if (cachedCodexSet.size > 0) {
+      pills.push(
+        cachedCodexSet.has(eff?.model)
+          ? '<span class="attr-pill good">命中本地缓存</span>'
+          : '<span class="attr-pill warn">不在 models_cache</span>'
+      );
+    }
+  } else if (backend === 'agy') {
+    if (eff?.apiKey?.trim()) {
+      pills.push('<span class="attr-pill good">Key 已配置</span>');
+    } else if (state.env?.envVars?.agyKeyEnv) {
+      pills.push(`<span class="attr-pill good">环境变量 ${escapeHtml(state.env.envVars.agyKeyEnv)}</span>`);
+    } else {
+      pills.push(`<span class="attr-pill ${usedTasks.length > 0 ? 'warn' : ''}">${usedTasks.length > 0 ? '缺少 Key/环境变量' : '未设 Key'}</span>`);
+    }
+  } else if (backend === 'claude') {
+    if (eff?.authToken?.trim()) pills.push('<span class="attr-pill good">Bearer Token</span>');
+    else if (eff?.apiKey?.trim()) pills.push('<span class="attr-pill good">API Key</span>');
+    else if (state.env?.envVars?.claudeAuthEnv) pills.push(`<span class="attr-pill good">环境变量 ${escapeHtml(state.env.envVars.claudeAuthEnv)}</span>`);
+    else pills.push('<span class="attr-pill">原生 claude auth</span>');
+  }
+
+  return `
+    <article class="agent-card ${isSelected ? 'selected' : ''}" data-action="edit-agent" data-agent="${escapeHtml(id)}">
+      <div class="agent-card-top">
+        <div>
+          <div class="agent-id-row">
+            <span class="agent-id">${escapeHtml(id)}</span>
+            <span class="tag ${meta.tagClass}">${escapeHtml(meta.short)}</span>
+          </div>
+          <div class="agent-model">${escapeHtml(eff?.model || '(未填写模型)')}</div>
+        </div>
+      </div>
+      ${pills.length > 0 ? `<div class="attr-row">${pills.join('')}</div>` : ''}
+      <div class="agent-card-foot">
+        <span class="usage-text">
+          ${
+            usedTasks.length > 0
+              ? `已分配给 ${usedTasks.length} 个角色：${escapeHtml(usedTasks.slice(0, 3).join(', '))}${usedTasks.length > 3 ? '…' : ''}`
+              : '暂未分配给任何角色'
+          }
+        </span>
+      </div>
+    </article>
+  `;
+}
+
 function renderAgentsTab() {
   const filters = [
     ['all', '全部'],
@@ -804,74 +951,51 @@ function renderAgentsTab() {
     ['claude', 'Claude Code CLI'],
   ];
 
-  const entries = Object.entries(state.config.agents || {}).filter(([id]) => {
-    if (state.backendFilter === 'all') return true;
-    return getAgentBackend(id) === state.backendFilter;
-  });
-
+  const allEntries = Object.entries(state.config.agents || {});
   const cachedCodexSet = new Set(state.env?.codex?.models || []);
+  const knownGroupIds = new Set(AGENT_GROUPS.map((g) => g.id));
 
-  const cards = entries
-    .map(([id, raw]) => {
-      const eff = resolveAgentEffective(id);
-      const backend = eff?.backend || 'antigravity';
-      const meta = BACKEND_META[backend] || BACKEND_META.antigravity;
-      const usedTasks = getTasksUsingAgent(id);
-      const isSelected = state.editingAgent?.originalId === id;
+  const sections = [];
+  for (const grp of AGENT_GROUPS) {
+    if (state.backendFilter !== 'all' && state.backendFilter !== grp.id) continue;
+    const grpEntries = allEntries.filter(([id]) => getAgentBackend(id) === grp.id);
+    if (grpEntries.length === 0) continue;
+    const meta = BACKEND_META[grp.id];
+    const cardsHtml = grpEntries.map(([id, raw]) => renderAgentCard(id, raw, cachedCodexSet)).join('');
+    sections.push(`
+      <section class="phase-section">
+        <div class="phase-header">
+          <span class="phase-bar" style="background:${grp.accent}"></span>
+          <h3>${escapeHtml(grp.label)}</h3>
+          ${meta ? helpDot('', { title: meta.label, body: escapeHtml(meta.desc) }) : ''}
+          <span class="phase-count">${grpEntries.length} 个槽位</span>
+          <button class="btn-ghost-sm" data-action="new-agent-backend" data-backend="${escapeHtml(grp.id)}">+ 新增</button>
+        </div>
+        <div class="agent-group-body">
+          <div class="agent-grid">${cardsHtml}</div>
+        </div>
+      </section>
+    `);
+  }
 
-      const pills = [];
-      if (raw.extends) pills.push(`<span class="attr-pill">继承 ${escapeHtml(raw.extends)}</span>`);
-      if (backend !== 'antigravity' && eff?.effort) pills.push(`<span class="attr-pill">effort: ${escapeHtml(eff.effort)}</span>`);
-
-      if (backend === 'codex') {
-        if (eff?.disableMcp === true) pills.push('<span class="attr-pill good">MCP 隔离</span>');
-        if (cachedCodexSet.size > 0) {
-          pills.push(
-            cachedCodexSet.has(eff?.model)
-              ? '<span class="attr-pill good">命中本地缓存</span>'
-              : '<span class="attr-pill warn">不在 models_cache</span>'
-          );
-        }
-      } else if (backend === 'agy') {
-        if (eff?.apiKey?.trim()) {
-          pills.push('<span class="attr-pill good">Key 已配置</span>');
-        } else if (state.env?.envVars?.agyKeyEnv) {
-          pills.push(`<span class="attr-pill good">环境变量 ${escapeHtml(state.env.envVars.agyKeyEnv)}</span>`);
-        } else {
-          pills.push(`<span class="attr-pill ${usedTasks.length > 0 ? 'warn' : ''}">${usedTasks.length > 0 ? '缺少 Key/环境变量' : '未设 Key'}</span>`);
-        }
-      } else if (backend === 'claude') {
-        if (eff?.authToken?.trim()) pills.push('<span class="attr-pill good">Bearer Token</span>');
-        else if (eff?.apiKey?.trim()) pills.push('<span class="attr-pill good">API Key</span>');
-        else if (state.env?.envVars?.claudeAuthEnv) pills.push(`<span class="attr-pill good">环境变量 ${escapeHtml(state.env.envVars.claudeAuthEnv)}</span>`);
-        else pills.push('<span class="attr-pill">原生 claude auth</span>');
-      }
-
-      return `
-        <article class="agent-card ${isSelected ? 'selected' : ''}" data-action="edit-agent" data-agent="${escapeHtml(id)}">
-          <div class="agent-card-top">
-            <div>
-              <div class="agent-id-row">
-                <span class="agent-id">${escapeHtml(id)}</span>
-                <span class="tag ${meta.tagClass}">${escapeHtml(meta.label)}</span>
-              </div>
-              <div class="agent-model">${escapeHtml(eff?.model || '(未填写模型)')}</div>
-            </div>
+  if (state.backendFilter === 'all') {
+    const otherEntries = allEntries.filter(([id]) => !knownGroupIds.has(getAgentBackend(id)));
+    if (otherEntries.length > 0) {
+      const cardsHtml = otherEntries.map(([id, raw]) => renderAgentCard(id, raw, cachedCodexSet)).join('');
+      sections.push(`
+        <section class="phase-section">
+          <div class="phase-header">
+            <span class="phase-bar" style="background:var(--phase-ops)"></span>
+            <h3>其他后端</h3>
+            <span class="phase-count">${otherEntries.length} 个槽位</span>
           </div>
-          <div class="attr-row">${pills.join('')}</div>
-          <div class="agent-card-foot">
-            <span class="usage-text">
-              ${
-                usedTasks.length > 0
-                  ? `已分配给 ${usedTasks.length} 个角色：${escapeHtml(usedTasks.slice(0, 3).join(', '))}${usedTasks.length > 3 ? '…' : ''}`
-                  : '暂未分配给任何角色'
-              }
-            </span>
+          <div class="agent-group-body">
+            <div class="agent-grid">${cardsHtml}</div>
           </div>
-        </article>
-      `;
-    })
-    .join('');
+        </section>
+      `);
+    }
+  }
 
   return `
     ${renderEnvStrip()}
@@ -886,8 +1010,8 @@ function renderAgentsTab() {
       </div>
       <button class="btn btn-primary" data-action="new-agent">+ 新增 Agent 槽位</button>
     </div>
-    <div class="agent-grid">
-      ${cards || '<div class="empty-state">当前筛选下没有 Agent 槽位，点击右上角「+ 新增 Agent 槽位」创建。</div>'}
+    <div class="phases-wrap">
+      ${sections.join('') || '<div class="empty-state">当前筛选下没有 Agent 槽位，点击右上角「+ 新增 Agent 槽位」创建。</div>'}
     </div>
   `;
 }
@@ -932,10 +1056,7 @@ function renderAgentDrawer() {
     <div class="drawer-backdrop" data-action="close-drawer">
       <aside class="drawer" role="dialog" aria-label="编辑 Agent" data-stop-prop="1">
         <div class="drawer-head">
-          <div>
-            <h3>${isNew ? '新增 Agent 槽位' : `编辑槽位 · ${escapeHtml(originalId)}`}</h3>
-            <p class="drawer-sub">${escapeHtml(meta.desc)}</p>
-          </div>
+          <h3>${isNew ? '新增 Agent 槽位' : `编辑槽位 · ${escapeHtml(originalId)}`}</h3>
           <button class="icon-btn" data-action="close-drawer" aria-label="关闭">✕</button>
         </div>
 
@@ -943,11 +1064,11 @@ function renderAgentDrawer() {
           <div class="form-grid">
             <label class="form-field">
               <span>槽位 ID *</span>
-              <input type="text" value="${escapeHtml(draftId)}" placeholder="例如 astra / carbon / claude_opus" data-draft-field="__id" />
+              <input type="text" value="${escapeHtml(draftId)}" placeholder="例如 astra / carbon" data-draft-field="__id" />
             </label>
 
             <label class="form-field">
-              <span>执行后端 (Backend) *</span>
+              <span class="label-with-help">执行后端 * ${helpDot('', { title: meta.label, body: escapeHtml(meta.desc) })}</span>
               <select data-draft-field="backend" ${draft.extends ? 'disabled title="已通过 extends 继承父槽位后端"' : ''}>
                 ${Object.entries(BACKEND_META)
                   .map(
@@ -961,7 +1082,7 @@ function renderAgentDrawer() {
             ${
               backend !== 'antigravity'
                 ? `<label class="form-field full">
-                    <span>复用已有槽位密钥与设置（extends · 可选）</span>
+                    <span class="label-with-help">复用配置 (extends) ${helpDot('extends_field')}</span>
                     <select data-draft-field="extends">
                       <option value="">不复用（独立配置）</option>
                       ${parentCandidates
@@ -981,7 +1102,7 @@ function renderAgentDrawer() {
                 type="text"
                 list="model-presets-list"
                 value="${escapeHtml(draft.model ?? '')}"
-                placeholder="${draft.extends ? `留空则继承: ${escapeHtml(eff.model || '')}` : '输入或从本机探测列表选择'}"
+                placeholder="${draft.extends ? `留空则继承: ${escapeHtml(eff.model || '')}` : '输入或选择模型'}"
                 data-draft-field="model"
               />
               <datalist id="model-presets-list">
@@ -1004,39 +1125,32 @@ function renderAgentDrawer() {
                     </select>
                   </label>
                   <label class="form-field">
-                    <span>静默超时 (秒)</span>
-                    <input type="number" min="0" max="3600" step="30" value="${escapeHtml(draft.idleTimeoutSec ?? (draft.extends ? '' : 600))}" placeholder="${draft.extends ? `继承 (${eff.idleTimeoutSec || 600}s)` : '600 (0=关闭)'}" data-draft-field="idleTimeoutSec" />
+                    <span class="label-with-help">静默超时 (秒) ${helpDot('idle_timeout')}</span>
+                    <input type="number" min="0" max="3600" step="30" value="${escapeHtml(draft.idleTimeoutSec ?? (draft.extends ? '' : 600))}" placeholder="${draft.extends ? `继承 (${eff.idleTimeoutSec || 600}s)` : '600'}" data-draft-field="idleTimeoutSec" />
                   </label>`
-                : `<div class="native-info-box full">
-                    <strong>Antigravity 原生极简配置</strong>
-                    <p>无需 API Key、Base URL、Sandbox 或 MCP 开关；角色绑定该槽位后，Coordinator 会自动按此模型名派生原生 Swarm Worker。</p>
-                  </div>`
+                : ''
             }
 
             ${
               backend === 'codex'
                 ? `<label class="form-field full">
-                    <span>默认沙箱 (sandbox)</span>
+                    <span class="label-with-help">默认沙箱 ${helpDot('sandbox_field')}</span>
                     <select data-draft-field="sandbox">
-                      <option value="workspace-write" ${(eff.sandbox || 'workspace-write') === 'workspace-write' ? 'selected' : ''}>workspace-write（推荐，仅允许写当前 Worktree）</option>
+                      <option value="workspace-write" ${(eff.sandbox || 'workspace-write') === 'workspace-write' ? 'selected' : ''}>workspace-write（推荐）</option>
                       <option value="read-only" ${eff.sandbox === 'read-only' ? 'selected' : ''}>read-only（只读）</option>
-                      <option value="danger-full-access" ${eff.sandbox === 'danger-full-access' ? 'selected' : ''}>danger-full-access（完全放开）</option>
+                      <option value="danger-full-access" ${eff.sandbox === 'danger-full-access' ? 'selected' : ''}>danger-full-access（放开）</option>
                     </select>
                   </label>
                   <div class="toggle-list full">
                     <label class="toggle-row">
                       <input type="checkbox" ${eff.disableMcp === true ? 'checked' : ''} data-draft-bool="disableMcp" />
-                      <div>
-                        <strong>禁用插件与全局 MCP (disableMcp)</strong>
-                        <span>推荐开启：屏蔽 node_repl 等全局工具，强制走高速原生补丁编辑（单次可通过 --enable-mcp 恢复）</span>
-                      </div>
+                      <span class="toggle-label">禁用插件与全局 MCP</span>
+                      ${helpDot('codex_disable_mcp')}
                     </label>
                     <label class="toggle-row">
                       <input type="checkbox" ${eff.subagents === true ? 'checked' : ''} data-draft-bool="subagents" />
-                      <div>
-                        <strong>允许 Codex 内部子代理 (subagents)</strong>
-                        <span>推荐关闭：由 Hybrid Swarm 统一编排阶段与上下文</span>
-                      </div>
+                      <span class="toggle-label">允许 Codex 内部子代理</span>
+                      ${helpDot('codex_subagents')}
                     </label>
                   </div>`
                 : ''
@@ -1045,29 +1159,29 @@ function renderAgentDrawer() {
             ${
               backend === 'agy'
                 ? `<label class="form-field full">
-                    <span>API Key（可选：留空时将读取环境变量 SWARM_AGY_API_KEY / GEMINI_API_KEY）</span>
+                    <span class="label-with-help">API Key ${helpDot('agy_api_key')}</span>
                     <div class="key-input-wrap">
                       <input
                         type="${showKey ? 'text' : 'password'}"
                         value="${escapeHtml(draft.apiKey ?? '')}"
-                        placeholder="${draft.extends && eff.apiKey ? '已继承父槽位密钥（留空复用）' : state.env?.envVars?.agyKeyEnv ? `已检测到环境变量 ${state.env.envVars.agyKeyEnv}（可留空）` : '填入 Gemini 或兼容中转 API Key'}"
+                        placeholder="${draft.extends && eff.apiKey ? '已继承父槽位密钥' : state.env?.envVars?.agyKeyEnv ? `已检测到 ${state.env.envVars.agyKeyEnv}` : '填入 API Key（可留空）'}"
                         data-draft-field="apiKey"
                       />
                       <button type="button" class="btn-ghost-sm" data-action="toggle-show-key">${showKey ? '隐藏' : '显示'}</button>
                     </div>
                   </label>
                   <label class="form-field full">
-                    <span>Base URL（可选）</span>
+                    <span class="label-with-help">Base URL ${helpDot('agy_base_url')}</span>
                     <input
                       type="text"
                       value="${escapeHtml(draft.baseUrl ?? '')}"
-                      placeholder="例如 https://gateway.example.com（末尾无需 /v1beta）"
+                      placeholder="https://gateway.example.com（可选）"
                       data-draft-field="baseUrl"
                     />
                   </label>
                   ${
                     !hasAgyKeyEffective(eff)
-                      ? `<div class="warn-box full">提示：当前未填 API Key 且未检测到 <code>SWARM_AGY_API_KEY</code> / <code>GEMINI_API_KEY</code>；若该槽位被设为任务主节点，运行前需补齐密钥。</div>`
+                      ? `<div class="warn-box full">未检测到 API Key 或 <code>SWARM_AGY_API_KEY</code>，设为任务主节点前需补齐。</div>`
                       : ''
                   }`
                 : ''
@@ -1078,45 +1192,41 @@ function renderAgentDrawer() {
                 ? `<label class="form-field full">
                     <span>鉴权方式</span>
                     <select data-draft-field="__claudeAuthMode">
-                      <option value="native" ${claudeAuthMode === 'native' ? 'selected' : ''}>原生 claude auth 订阅登录（无需填写密钥）</option>
-                      <option value="apikey" ${claudeAuthMode === 'apikey' ? 'selected' : ''}>Anthropic API Key (apiKey)</option>
-                      <option value="bearer" ${claudeAuthMode === 'bearer' ? 'selected' : ''}>第三方兼容中转 Bearer Token (authToken)</option>
+                      <option value="native" ${claudeAuthMode === 'native' ? 'selected' : ''}>原生 claude auth 登录</option>
+                      <option value="apikey" ${claudeAuthMode === 'apikey' ? 'selected' : ''}>Anthropic API Key</option>
+                      <option value="bearer" ${claudeAuthMode === 'bearer' ? 'selected' : ''}>Bearer Token 中转</option>
                     </select>
                   </label>
                   ${
                     claudeAuthMode !== 'native'
                       ? `<label class="form-field full">
-                          <span>${claudeAuthMode === 'bearer' ? 'Bearer Token (authToken)' : 'API Key (apiKey)'}</span>
+                          <span class="label-with-help">${claudeAuthMode === 'bearer' ? 'Bearer Token' : 'API Key'} ${helpDot('claude_auth_key')}</span>
                           <div class="key-input-wrap">
                             <input
                               type="${showKey ? 'text' : 'password'}"
                               value="${escapeHtml(claudeAuthMode === 'bearer' ? draft.authToken ?? '' : draft.apiKey ?? '')}"
-                              placeholder="${draft.extends ? '留空继承父槽位密钥' : '留空则尝试读取 SWARM_CLAUDE_* 环境变量'}"
+                              placeholder="${draft.extends ? '留空继承父槽位密钥' : '留空读取环境变量'}"
                               data-draft-field="${claudeAuthMode === 'bearer' ? 'authToken' : 'apiKey'}"
                             />
                             <button type="button" class="btn-ghost-sm" data-action="toggle-show-key">${showKey ? '隐藏' : '显示'}</button>
                           </div>
                         </label>
                         <label class="form-field full">
-                          <span>Base URL（可选，中转端点）</span>
-                          <input type="text" value="${escapeHtml(draft.baseUrl ?? '')}" placeholder="留空使用官方 Anthropic API" data-draft-field="baseUrl" />
+                          <span class="label-with-help">Base URL ${helpDot('claude_base_url')}</span>
+                          <input type="text" value="${escapeHtml(draft.baseUrl ?? '')}" placeholder="留空使用官方 API" data-draft-field="baseUrl" />
                         </label>`
                       : ''
                   }
                   <div class="toggle-list full">
                     <label class="toggle-row">
                       <input type="checkbox" ${Boolean(eff.dangerouslySkipPermissions || eff.dangerouslyBypass) ? 'checked' : ''} data-draft-bool="dangerouslySkipPermissions" />
-                      <div>
-                        <strong>无头自动放行写权限 (dangerouslySkipPermissions)</strong>
-                        <span>仅在写入任务生效；只读任务仍自动锁定 plan 模式并禁用写工具</span>
-                      </div>
+                      <span class="toggle-label">无头自动放行写权限</span>
+                      ${helpDot('claude_skip_perms')}
                     </label>
                     <label class="toggle-row">
                       <input type="checkbox" ${eff.disableMcp === true ? 'checked' : ''} data-draft-bool="disableMcp" />
-                      <div>
-                        <strong>禁用外部 MCP (--strict-mcp-config)</strong>
-                        <span>加速无头启动并避免误触无关 MCP</span>
-                      </div>
+                      <span class="toggle-label">禁用外部 MCP</span>
+                      ${helpDot('claude_disable_mcp')}
                     </label>
                   </div>`
                 : ''
@@ -1155,12 +1265,16 @@ function renderAgentDrawer() {
 function renderJsonTab() {
   const clean = buildCleanProfilesJson();
   const displayObj = state.maskSecretsInJson ? maskConfigForPreview(clean) : clean;
+  const pathText = state.profilesPath || 'skills/hybrid-swarm/profiles.json';
   return `
     <div class="json-panel">
       <div class="json-head">
-        <div>
-          <h3>实时生成的 profiles.json</h3>
-          <p class="muted-note">落盘路径：<code>${escapeHtml(state.profilesPath || 'skills/hybrid-swarm/profiles.json')}</code>（本文件已被 .gitignore 忽略，不会误提交）</p>
+        <div class="json-title-row">
+          <h3>profiles.json 预览</h3>
+          ${helpDot('', {
+            title: '本地落盘路径',
+            body: `保存到 <code>${escapeHtml(pathText)}</code>；该文件已被 <code>.gitignore</code> 忽略，不会误提交。`,
+          })}
         </div>
         <div class="json-head-actions">
           <button class="btn btn-secondary" data-action="toggle-mask-json">
@@ -1224,7 +1338,7 @@ function renderHelpTab() {
           <li><strong><code>monitor</code> 仅限 Antigravity 原生</strong>：定时监控必须调用桌面内置的 <code>schedule</code> 定时器与 <code>swarm(action="status")</code> 消息板工具，外部 CLI 无此能力。</li>
           <li><strong><code>context_compact</code> 仅限外部 CLI</strong>：上下文压缩在 <code>swarm-worker.mjs</code> Node 子进程内同步执行（冷缓存续接前 / 中途容灾接力时），Node 脚本无法拉起桌面原生会话。若想用 Gemini Helium 做压缩，请配置为 <code>Antigravity CLI (agy)</code> 后端。</li>
           <li><strong>原生与外部 CLI 不可混排在同一容灾链</strong>：多 Agent 自动容灾（主节点失败自动切备节点）在 <code>swarm-worker.mjs</code> 内闭环完成，只能串联 <code>codex</code> / <code>agy</code> / <code>claude</code>；分配给原生模型的角色固定为单选。</li>
-          <li><strong>读写与只读阶段防误配</strong>：只读评审角色（<code>plan_review</code> / <code>code_review</code> / <code>bug_triage</code> / <code>test_design</code>）锁定 <code>read-only</code>；开发/测试/修复写入角色禁止设为 <code>read-only</code>；<code>context_compact</code> 内部硬编码只读。</li>
+          <li><strong>读写与只读阶段防误配</strong>：纯审查/排查角色（<code>plan_review</code> / <code>bug_triage</code> / <code>code_review</code>）锁定 <code>read-only</code>（报告完整输出到 <code>last_message.txt</code>）；设计文档角色（<code>design_plan</code> / <code>plan_refine</code> / <code>test_design</code>）默认推荐 <code>read-only</code> 并允许按需切 <code>workspace-write</code>；开发/测试/修复写入角色禁止设为 <code>read-only</code>；<code>context_compact</code> 内部硬编码只读。</li>
           <li><strong>Codex 默认开启 <code>disableMcp</code></strong>：无头运行时自动屏蔽 <code>node_repl</code> 等全局插件与 MCP，强制走高速原生补丁编辑（单次 CLI 调试可用 <code>--enable-mcp</code> 临时恢复）。</li>
         </ul>
       </section>
@@ -1243,15 +1357,14 @@ function renderHelpTab() {
       </section>
 
       <section class="help-card">
-        <h3>5. 续接策略（Continuity）说明</h3>
-        <p>续接策略只在<strong>同一链路多次 <code>resume</code></strong> 时生效（例如 <code>fix_test_failure</code> / <code>fix_review_defect</code>）；<code>design_plan</code>、<code>test_design</code> 以及 <code>implement</code> 的每个 <code>Batch 1..N</code> 默认都是全新 <code>run</code>，不会叠加数千万 Token 历史。</p>
+        <h3>5. 续接策略（Continuity）与压缩阈值</h3>
+        <p>全局续接策略只在<strong>同一链路多次 <code>resume</code></strong> 时生效（例如 <code>fix_test_failure</code> / <code>fix_review_defect</code>）；<code>design_plan</code>、<code>test_design</code> 以及 <code>implement</code> 的每个 <code>Batch 1..N</code> 默认都是全新 <code>run</code>。</p>
         <table class="help-table">
           <thead><tr><th>策略</th><th>生效规则</th></tr></thead>
           <tbody>
-            <tr><td><code>auto</code>（推荐）</td><td>同 CLI + 同模型且距上轮结束 <code>≤ TTL</code>（默认 300s，热缓存有效）时直接原生 <code>resume</code>；否则自动经 <code>context_compact</code> 压缩后开干净新会话。</td></tr>
+            <tr><td><code>auto</code>（推荐）</td><td>同 CLI + 同模型且距上轮结束 <code>≤ TTL</code>（默认 300s）直接原生 <code>resume</code>；缓存过期时，若上一轮真实上下文 <code>&lt; compactMinTokens</code>（默认 40,000 tokens）也直接原生 <code>resume</code>，否则经 <code>context_compact</code> 压缩后开干净新会话（设为 <code>0</code> 表示超时即压缩）。</td></tr>
             <tr><td><code>compact</code></td><td>每次续接都先调用 <code>context_compact</code> 提炼摘要 + 实时 Git 状态，再开新会话。</td></tr>
             <tr><td><code>resume</code></td><td>同 CLI 始终原生 <code>resume</code>（仅跨不同 CLI 时自动压缩交接）。</td></tr>
-            <tr><td><code>fresh</code></td><td>忽略前序会话，强制干净启动（如需针对单个角色覆盖，可点该行右侧 <code>⚙</code>）。</td></tr>
           </tbody>
         </table>
       </section>
@@ -1276,6 +1389,7 @@ function render() {
     body = renderHelpTab();
   }
 
+  state.activePopover = null;
   root.innerHTML = `
     <div class="shell">
       ${renderHeader()}
@@ -1284,10 +1398,94 @@ function render() {
         ${body}
       </main>
       ${renderAgentDrawer()}
+      <div id="help-popover-slot"></div>
       <div id="toast-slot"></div>
     </div>
   `;
   renderToast();
+}
+
+let popoverHideTimer = null;
+
+function cancelPopoverHide() {
+  if (popoverHideTimer) {
+    clearTimeout(popoverHideTimer);
+    popoverHideTimer = null;
+  }
+}
+
+function schedulePopoverHide(delayMs = 130) {
+  cancelPopoverHide();
+  popoverHideTimer = setTimeout(() => {
+    popoverHideTimer = null;
+    closeHelpPopover();
+  }, delayMs);
+}
+
+function closeHelpPopover() {
+  cancelPopoverHide();
+  if (!state.activePopover) return;
+  if (state.activePopover.anchorEl) {
+    state.activePopover.anchorEl.classList.remove('active');
+    state.activePopover.anchorEl.setAttribute('aria-expanded', 'false');
+  }
+  state.activePopover = null;
+  const slot = document.getElementById('help-popover-slot');
+  if (slot) slot.innerHTML = '';
+}
+
+function showHelpPopover(btn) {
+  cancelPopoverHide();
+  if (state.activePopover && state.activePopover.anchorEl === btn) {
+    return;
+  }
+  closeHelpPopover();
+
+  const key = btn.dataset.helpKey || '';
+  const preset = key ? HELP_COPY[key] : null;
+  const title = preset ? preset.title : btn.dataset.helpTitle || '说明';
+  const body = preset ? preset.body : btn.dataset.helpBody || '';
+
+  const slot = document.getElementById('help-popover-slot');
+  if (!slot) return;
+
+  btn.classList.add('active');
+  btn.setAttribute('aria-expanded', 'true');
+  state.activePopover = { key, title, body, anchorEl: btn };
+
+  slot.innerHTML = `
+    <div class="help-popover" role="tooltip">
+      <div class="help-popover-head">
+        <strong>${escapeHtml(title)}</strong>
+      </div>
+      <div class="help-popover-body">${body}</div>
+    </div>
+  `;
+
+  const pop = slot.querySelector('.help-popover');
+  if (!pop) return;
+  const rect = btn.getBoundingClientRect();
+  const popRect = pop.getBoundingClientRect();
+  const pad = 10;
+  let left = rect.left + rect.width / 2 - popRect.width / 2;
+  left = Math.max(pad, Math.min(left, window.innerWidth - popRect.width - pad));
+
+  let top = rect.bottom + 8;
+  if (top + popRect.height + pad > window.innerHeight) {
+    top = Math.max(pad, rect.top - popRect.height - 8);
+  }
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+}
+
+function markDirtyInline() {
+  if (state.dirty) return;
+  state.dirty = true;
+  const tag = document.querySelector('.saved-tag');
+  if (tag) {
+    tag.className = 'unsaved-dot';
+    tag.textContent = '● 未保存';
+  }
 }
 
 function openNewAgent(initialBackend = 'codex', extendsId = '') {
@@ -1520,8 +1718,63 @@ function fallbackCopy(text, successMsg) {
   }
 }
 
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && state.activePopover) {
+    closeHelpPopover();
+  }
+});
+
+window.addEventListener('resize', () => closeHelpPopover());
+window.addEventListener('scroll', () => closeHelpPopover(), true);
+
+document.addEventListener('mouseover', (e) => {
+  const dot = e.target.closest?.('.help-dot');
+  if (dot) {
+    showHelpPopover(dot);
+    return;
+  }
+  if (e.target.closest?.('.help-popover')) {
+    cancelPopoverHide();
+  }
+});
+
+document.addEventListener('mouseout', (e) => {
+  const fromDot = e.target.closest?.('.help-dot');
+  const fromPop = e.target.closest?.('.help-popover');
+  if (!fromDot && !fromPop) return;
+  const toEl = e.relatedTarget;
+  if (toEl && (toEl.closest?.('.help-dot') || toEl.closest?.('.help-popover'))) {
+    return;
+  }
+  schedulePopoverHide(130);
+});
+
+document.addEventListener('focusin', (e) => {
+  const dot = e.target.closest?.('.help-dot');
+  if (dot) showHelpPopover(dot);
+});
+
+document.addEventListener('focusout', (e) => {
+  const dot = e.target.closest?.('.help-dot');
+  if (dot) schedulePopoverHide(80);
+});
+
 document.addEventListener('click', (e) => {
   const target = e.target.closest('[data-action]');
+  if (target?.dataset.action === 'toggle-help') {
+    e.preventDefault();
+    e.stopPropagation();
+    if (state.activePopover && state.activePopover.anchorEl === target) {
+      closeHelpPopover();
+    } else {
+      showHelpPopover(target);
+    }
+    return;
+  }
+  if (state.activePopover && !e.target.closest('.help-popover')) {
+    closeHelpPopover();
+  }
+
   if (!target) {
     if (e.target.classList.contains('drawer-backdrop')) {
       state.editingAgent = null;
@@ -1535,7 +1788,6 @@ document.addEventListener('click', (e) => {
     case 'switch-tab':
       state.tab = target.dataset.tab;
       state.addingBackupTask = null;
-      state.continuityEditTask = null;
       render();
       break;
     case 'filter-backend':
@@ -1577,18 +1829,11 @@ document.addEventListener('click', (e) => {
       render();
       break;
     }
-    case 'open-continuity-override':
-      state.continuityEditTask = target.dataset.task;
-      render();
-      break;
-    case 'clear-task-continuity':
-      delete state.config.tasks[target.dataset.task].continuity;
-      state.continuityEditTask = null;
-      state.dirty = true;
-      render();
-      break;
     case 'new-agent':
       openNewAgent(state.backendFilter === 'all' ? 'codex' : state.backendFilter);
+      break;
+    case 'new-agent-backend':
+      openNewAgent(target.dataset.backend || 'codex');
       break;
     case 'edit-agent': {
       const aid = target.dataset.agent;
@@ -1680,6 +1925,8 @@ document.addEventListener('change', (e) => {
       if (BACKEND_META[b]?.supportsSandbox) {
         if (READONLY_STAGE_TASKS.has(tid) || tid === compactorTaskName()) {
           tcfg.sandbox = 'read-only';
+        } else if (DESIGN_DOC_TASKS.has(tid) && !tcfg.sandbox) {
+          tcfg.sandbox = 'read-only';
         } else if (WRITE_STAGE_TASKS.has(tid) && tcfg.sandbox === 'read-only') {
           tcfg.sandbox = 'workspace-write';
         }
@@ -1702,6 +1949,8 @@ document.addEventListener('change', (e) => {
       if (BACKEND_META[getAgentBackend(bid)]?.supportsSandbox) {
         if (READONLY_STAGE_TASKS.has(tid) || tid === compactorTaskName()) {
           tcfg.sandbox = 'read-only';
+        } else if (DESIGN_DOC_TASKS.has(tid) && !tcfg.sandbox) {
+          tcfg.sandbox = 'read-only';
         } else if (WRITE_STAGE_TASKS.has(tid) && tcfg.sandbox === 'read-only') {
           tcfg.sandbox = 'workspace-write';
         }
@@ -1720,28 +1969,33 @@ document.addEventListener('change', (e) => {
     return;
   }
 
-  if (action === 'task-continuity') {
-    const tid = el.dataset.task;
-    if (!el.value) delete state.config.tasks[tid].continuity;
-    else state.config.tasks[tid].continuity = el.value;
-    state.continuityEditTask = null;
-    state.dirty = true;
-    render();
-    return;
-  }
-
   if (action === 'task-interval') {
-    state.config.tasks[el.dataset.task].intervalSec = Math.max(60, Number(el.value) || 300);
-    state.dirty = true;
-    render();
+    const raw = String(el.value ?? '').trim();
+    const n = raw === '' ? 300 : Number(raw);
+    const clamped = Number.isFinite(n) && n >= 60 ? Math.round(n) : 300;
+    state.config.tasks[el.dataset.task].intervalSec = clamped;
+    el.value = String(clamped);
+    markDirtyInline();
     return;
   }
 
   if (action === 'set-ttl') {
-    const n = Number(el.value);
-    state.config.compactCacheTtlSec = Number.isFinite(n) && n >= 0 ? n : 300;
-    state.dirty = true;
-    render();
+    const raw = String(el.value ?? '').trim();
+    const n = raw === '' ? 300 : Number(raw);
+    const clamped = Number.isFinite(n) && n >= 0 ? Math.round(n) : 300;
+    state.config.compactCacheTtlSec = clamped;
+    el.value = String(clamped);
+    markDirtyInline();
+    return;
+  }
+
+  if (action === 'set-min-tokens') {
+    const raw = String(el.value ?? '').trim();
+    const n = raw === '' ? 40000 : Number(raw);
+    const clamped = Number.isFinite(n) && n >= 0 ? Math.round(n) : 40000;
+    state.config.compactMinTokens = clamped;
+    el.value = String(clamped);
+    markDirtyInline();
     return;
   }
 
@@ -1828,6 +2082,41 @@ document.addEventListener('change', (e) => {
 
 document.addEventListener('input', (e) => {
   const el = e.target;
+  const action = el.dataset.action;
+  if (action === 'set-ttl') {
+    const raw = String(el.value ?? '').trim();
+    if (raw !== '') {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n >= 0) {
+        state.config.compactCacheTtlSec = Math.round(n);
+        markDirtyInline();
+      }
+    }
+    return;
+  }
+  if (action === 'set-min-tokens') {
+    const raw = String(el.value ?? '').trim();
+    if (raw !== '') {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n >= 0) {
+        state.config.compactMinTokens = Math.round(n);
+        markDirtyInline();
+      }
+    }
+    return;
+  }
+  if (action === 'task-interval') {
+    const raw = String(el.value ?? '').trim();
+    if (raw !== '') {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n >= 60) {
+        state.config.tasks[el.dataset.task].intervalSec = Math.round(n);
+        markDirtyInline();
+      }
+    }
+    return;
+  }
+
   if (!el.dataset.draftField || !state.editingAgent) return;
   const f = el.dataset.draftField;
   if (f === '__id') {
@@ -1859,25 +2148,30 @@ document.addEventListener('input', (e) => {
   }
 });
 
+function applyThemeContext(ctx) {
+  const theme =
+    ctx?.theme ||
+    (window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+  document.documentElement.dataset.theme = theme;
+  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+}
+
 async function boot() {
+  applyThemeContext(null);
   render();
   try {
-    mcpApp = new App({ name: 'Hybrid Swarm Config', version: '0.4.0' }, {});
+    mcpApp = new App({ name: 'Hybrid Swarm Config', version: '0.4.1' }, {});
     let initialLoaded = false;
     mcpApp.ontoolresult = () => {
       if (state.mcpConnected && initialLoaded && !state.dirty) {
         fetchLiveState();
       }
     };
-    mcpApp.onhostcontextchanged = (ctx) => {
-      if (ctx?.theme) applyDocumentTheme(ctx.theme);
-      if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-    };
+    mcpApp.onhostcontextchanged = (ctx) => applyThemeContext(ctx);
     await mcpApp.connect();
     state.mcpConnected = true;
-    const ctx = mcpApp.getHostContext();
-    if (ctx?.theme) applyDocumentTheme(ctx.theme);
-    if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+    applyThemeContext(mcpApp.getHostContext());
     await fetchLiveState();
     initialLoaded = true;
   } catch {

@@ -4,6 +4,7 @@
   "defaultIdleTimeoutSec": 600,
   "contextContinuity": "auto",
   "compactCacheTtlSec": 300,
+  "compactMinTokens": 40000,
   "binaries": {
     "codex": "codex",
     "agy": "agy",
@@ -86,7 +87,6 @@
     "test_design": {
       "agents": ["neon"],
       "phase": "design",
-      "continuity": "fresh",
       "sandbox": "read-only",
       "description": "Fast, minimal change-scoped test checklist from frozen plan (no re-review)"
     },

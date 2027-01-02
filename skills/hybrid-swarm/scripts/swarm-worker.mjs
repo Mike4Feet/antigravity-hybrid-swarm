@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * swarm-worker.mjs (v0.4.0)
+ * swarm-worker.mjs (v0.4.1)
  *
  * Zero-dependency tri-backend runner with two-layer (`agents` + `tasks`) routing,
  * ordered multi-agent failover (`tasks.<task>.agents: [agentA, agentB]`), and
@@ -62,6 +62,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const VALID_CONTINUITY_MODES = new Set(['auto', 'compact', 'resume', 'fresh']);
 const DEFAULT_COMPACTOR_TASK = 'context_compact';
 const DEFAULT_COMPACT_TTL_SEC = 300;
+const DEFAULT_COMPACT_MIN_TOKENS = 40000;
 
 const DEFAULT_AGY_API_KEY_ENVS = ['SWARM_AGY_API_KEY', 'GEMINI_API_KEY'];
 const DEFAULT_AGY_BASE_URL_ENVS = ['SWARM_AGY_BASE_URL', 'GOOGLE_GEMINI_BASE_URL'];
@@ -449,10 +450,8 @@ function resolveTaskAgentNames(taskCfg) {
   return [];
 }
 
-function resolveContinuityPolicy(flags, taskCfg, profilesConfig) {
-  const raw = String(
-    flags.continuity || taskCfg?.continuity || profilesConfig.contextContinuity || 'auto'
-  )
+function resolveContinuityPolicy(flags, profilesConfig) {
+  const raw = String(flags.continuity || profilesConfig.contextContinuity || 'auto')
     .trim()
     .toLowerCase();
   if (!VALID_CONTINUITY_MODES.has(raw)) {
@@ -463,15 +462,16 @@ function resolveContinuityPolicy(flags, taskCfg, profilesConfig) {
   return raw;
 }
 
-function resolveCompactTtlSec(flags, taskCfg, profilesConfig) {
+function resolveCompactTtlSec(flags, profilesConfig) {
   const raw =
     flags['compact-ttl'] !== undefined
       ? flags['compact-ttl']
-      : taskCfg?.compactCacheTtlSec !== undefined
-        ? taskCfg.compactCacheTtlSec
-        : profilesConfig.compactCacheTtlSec !== undefined
-          ? profilesConfig.compactCacheTtlSec
-          : DEFAULT_COMPACT_TTL_SEC;
+      : profilesConfig.compactCacheTtlSec !== undefined
+        ? profilesConfig.compactCacheTtlSec
+        : DEFAULT_COMPACT_TTL_SEC;
+  if (typeof raw === 'string' && raw.trim() === '') {
+    throw new Error('Invalid compact cache TTL seconds: (empty)');
+  }
   const n = Number(raw);
   if (!Number.isFinite(n) || n < 0) {
     throw new Error(`Invalid compact cache TTL seconds: ${raw}`);
@@ -479,7 +479,24 @@ function resolveCompactTtlSec(flags, taskCfg, profilesConfig) {
   return n;
 }
 
-function resolveExecutionPlan({ flags, profilesConfig, prevRun }) {
+function resolveCompactMinTokens(flags, profilesConfig) {
+  const raw =
+    flags['compact-min-tokens'] !== undefined
+      ? flags['compact-min-tokens']
+      : profilesConfig.compactMinTokens !== undefined
+        ? profilesConfig.compactMinTokens
+        : DEFAULT_COMPACT_MIN_TOKENS;
+  if (typeof raw === 'string' && raw.trim() === '') {
+    throw new Error('Invalid compact min tokens: (empty)');
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new Error(`Invalid compact min tokens: ${raw}`);
+  }
+  return Math.round(n);
+}
+
+function resolveExecutionPlan({ mode = 'run', flags, profilesConfig, prevRun }) {
   const aliases = profilesConfig.roleAliases || {};
   let requestedTask = null;
 
@@ -515,6 +532,7 @@ function resolveExecutionPlan({ flags, profilesConfig, prevRun }) {
   }
 
   let candidateNames = [];
+  let stickyResumedAgent = null;
   if (flags.agent) {
     const requestedAgent = String(flags.agent).trim();
     if (
@@ -528,7 +546,25 @@ function resolveExecutionPlan({ flags, profilesConfig, prevRun }) {
     }
     candidateNames = [requestedAgent];
   } else if (configuredAgents.length > 0) {
-    candidateNames = configuredAgents;
+    candidateNames = [...configuredAgents];
+    // On same-task resume after a failover-completed run, keep the previously
+    // successful agent first so it continues on its warm session instead of
+    // bouncing back to the failed primary across backends.
+    const prevTaskNormalized = prevRun?.task || (prevRun?.role ? aliases[prevRun.role] || prevRun.role : null);
+    if (
+      mode === 'resume' &&
+      prevRun?.agent &&
+      prevRun.ok !== false &&
+      (!prevTaskNormalized || prevTaskNormalized === requestedTask) &&
+      candidateNames.includes(prevRun.agent) &&
+      candidateNames[0] !== prevRun.agent
+    ) {
+      stickyResumedAgent = prevRun.agent;
+      candidateNames = [
+        prevRun.agent,
+        ...candidateNames.filter((name) => name !== prevRun.agent),
+      ];
+    }
   } else if (prevRun?.agent) {
     candidateNames = [prevRun.agent];
   } else {
@@ -569,6 +605,7 @@ function resolveExecutionPlan({ flags, profilesConfig, prevRun }) {
     taskName: requestedTask,
     taskCfg,
     candidates,
+    stickyResumedAgent,
   };
 }
 
@@ -1568,6 +1605,7 @@ async function executeCodexBackend({
 
   let capturedSessionId = sessionId;
   let usage = null;
+  let lastStepContextTokens = null;
   let lastAgentMessage = '';
   let turnError = null;
   let sawTurnCompleted = false;
@@ -1690,6 +1728,8 @@ async function executeCodexBackend({
       (missingTerminalResult ? 'codex exited 0 without emitting a terminal turn.completed event' : null) ||
       (exitCode !== 0 ? stderrTail.trim() || `codex exited with code ${exitCode}` : null);
 
+  const ctxInfo = capturedSessionId ? extractCodexSessionContextTokens(capturedSessionId) : null;
+
   return {
     backend: 'codex',
     model,
@@ -1699,6 +1739,8 @@ async function executeCodexBackend({
     exit_code: effectiveExitCode,
     ok,
     usage,
+    context_tokens: ctxInfo?.tokens ?? null,
+    context_tokens_source: ctxInfo?.source ?? null,
     error,
     last_message: lastAgentMessage,
     structured_report: structuredReport,
@@ -1814,6 +1856,7 @@ async function executeAgyBackend({
 
   let capturedSessionId = sessionId;
   let usage = null;
+  let lastStepContextTokens = null;
   let lastAgentMessage = '';
   let structuredReport = null;
   let resultStatus = null;
@@ -1871,6 +1914,12 @@ async function executeAgyBackend({
           status: 'running',
         });
       }
+      if (ev.event === 'step_update' && ev.step_update?.usage) {
+        const stepTokens = computeAgyStepContextTokens(ev.step_update.usage);
+        if (stepTokens !== null) {
+          lastStepContextTokens = stepTokens;
+        }
+      }
       if (ev.event === 'result' && ev.result) {
         const r = ev.result;
         if (r.conversation_id) capturedSessionId = r.conversation_id;
@@ -1918,6 +1967,8 @@ async function executeAgyBackend({
     exit_code: effectiveExitCode,
     ok,
     usage,
+    context_tokens: lastStepContextTokens,
+    context_tokens_source: lastStepContextTokens !== null ? 'agy_last_step_usage' : null,
     error,
     last_message: lastAgentMessage,
     structured_report: structuredReport,
@@ -2063,6 +2114,7 @@ async function executeClaudeBackend({
   let capturedSessionId = sessionId;
   let ledgerRecorded = false;
   let usage = null;
+  let lastAssistantContextTokens = null;
   let lastAssistantText = '';
   let lastAgentMessage = '';
   let structuredReport = null;
@@ -2127,6 +2179,12 @@ async function executeClaudeBackend({
     onJsonLine: (ev) => {
       if (ev.session_id) {
         captureSession(ev.session_id);
+      }
+      if (ev.type === 'assistant' && ev.message?.usage) {
+        const msgTokens = computeClaudeMessageContextTokens(ev.message.usage);
+        if (msgTokens !== null) {
+          lastAssistantContextTokens = msgTokens;
+        }
       }
       if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
         for (const blk of ev.message.content) {
@@ -2198,6 +2256,16 @@ async function executeClaudeBackend({
       (missingTerminalResult ? 'claude exited 0 without emitting a terminal result event' : null) ||
       (exitCode !== 0 ? stderrTail.trim() || `claude exited with code ${exitCode}` : null);
 
+  let contextTokens = lastAssistantContextTokens;
+  let contextTokensSource = contextTokens !== null ? 'claude_last_assistant_usage' : null;
+  if (contextTokens === null && capturedSessionId) {
+    const sessionCtx = extractClaudeSessionContextTokens(capturedSessionId);
+    if (sessionCtx) {
+      contextTokens = sessionCtx.tokens;
+      contextTokensSource = sessionCtx.source;
+    }
+  }
+
   return {
     backend: 'claude',
     model,
@@ -2208,6 +2276,8 @@ async function executeClaudeBackend({
     exit_code: effectiveExitCode,
     ok,
     usage,
+    context_tokens: contextTokens,
+    context_tokens_source: contextTokensSource,
     error,
     last_message: lastAgentMessage,
     structured_report: structuredReport,
@@ -2272,7 +2342,13 @@ function extractPartialMessagesFromEvents(eventsPath, backend, maxChars = 5000) 
           snippets.push(ev.item.text.trim());
         }
       } else if (backend === 'claude') {
-        if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
+        if (ev.type === 'assistant' && ev.message?.usage) {
+        const msgTokens = computeClaudeMessageContextTokens(ev.message.usage);
+        if (msgTokens !== null) {
+          lastAssistantContextTokens = msgTokens;
+        }
+      }
+      if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
           for (const blk of ev.message.content) {
             if (blk?.type === 'text' && typeof blk.text === 'string' && blk.text.trim()) {
               snippets.push(blk.text.trim());
@@ -2766,10 +2842,241 @@ async function runContextCompactor({
   };
 }
 
+function computeAgyStepContextTokens(usage) {
+  if (!usage || typeof usage !== 'object') return null;
+  const inTok = Number(usage.input_tokens) || 0;
+  const cacheRead = Number(usage.cache_read_tokens) || 0;
+  const outTok = Number(usage.output_tokens) || 0;
+  const total = inTok + cacheRead + outTok;
+  return Number.isFinite(total) && total > 0 ? Math.round(total) : null;
+}
+
+function computeClaudeMessageContextTokens(usage) {
+  if (!usage || typeof usage !== 'object') return null;
+  const inTok = Number(usage.input_tokens) || 0;
+  const cacheRead = Number(usage.cache_read_input_tokens) || 0;
+  const cacheCreate = Number(usage.cache_creation_input_tokens) || 0;
+  const outTok = Number(usage.output_tokens) || 0;
+  const total = inTok + cacheRead + cacheCreate + outTok;
+  return Number.isFinite(total) && total > 0 ? Math.round(total) : null;
+}
+
+function findCodexSessionFile(sessionId, env = process.env) {
+  if (!sessionId || typeof sessionId !== 'string') return null;
+  const codexHome =
+    env && typeof env.CODEX_HOME === 'string' && env.CODEX_HOME.trim()
+      ? path.resolve(expandHome(env.CODEX_HOME.trim()))
+      : path.join(os.homedir(), '.codex');
+  const sessionsRoot = path.join(codexHome, 'sessions');
+  if (!fs.existsSync(sessionsRoot)) return null;
+
+  const walkNewestFirst = (dir, depth) => {
+    if (depth > 4) return null;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return null;
+    }
+    const files = [];
+    const subdirs = [];
+    for (const ent of entries) {
+      if (ent.isFile() && ent.name.endsWith('.jsonl') && ent.name.includes(sessionId)) {
+        files.push(path.join(dir, ent.name));
+      } else if (ent.isDirectory()) {
+        subdirs.push(ent.name);
+      }
+    }
+    if (files.length > 0) {
+      files.sort();
+      return files[files.length - 1];
+    }
+    subdirs.sort().reverse();
+    for (const sub of subdirs) {
+      const found = walkNewestFirst(path.join(dir, sub), depth + 1);
+      if (found) return found;
+    }
+    return null;
+  };
+
+  return walkNewestFirst(sessionsRoot, 0);
+}
+
+function scanJsonlBackward(filePath, matcher, tailBytes = 512 * 1024) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  let size = 0;
+  try {
+    size = fs.statSync(filePath).size;
+  } catch {
+    return null;
+  }
+  if (size <= 0) return null;
+
+  const scanText = (text, skipFirstPartial) => {
+    const lines = text.split(/\r?\n/);
+    const minIdx = skipFirstPartial ? 1 : 0;
+    for (let i = lines.length - 1; i >= minIdx; i--) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      const res = matcher(line);
+      if (res !== null && res !== undefined) return res;
+    }
+    return null;
+  };
+
+  if (size > tailBytes) {
+    let fd = null;
+    try {
+      fd = fs.openSync(filePath, 'r');
+      const buf = Buffer.allocUnsafe(tailBytes);
+      const bytesRead = fs.readSync(fd, buf, 0, tailBytes, size - tailBytes);
+      const foundInTail = scanText(buf.subarray(0, bytesRead).toString('utf8'), true);
+      if (foundInTail !== null) return foundInTail;
+    } catch {
+      return null;
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore close error
+        }
+      }
+    }
+  }
+
+  try {
+    const full = fs.readFileSync(filePath, 'utf8');
+    return scanText(full, false);
+  } catch {
+    return null;
+  }
+}
+
+function extractCodexSessionContextTokens(sessionId, env = process.env) {
+  const filePath = findCodexSessionFile(sessionId, env);
+  if (!filePath) return null;
+  return scanJsonlBackward(filePath, (line) => {
+    if (!line.includes('last_token_usage')) return null;
+    try {
+      const ev = JSON.parse(line);
+      const ltu = ev?.payload?.type === 'token_count' ? ev?.payload?.info?.last_token_usage : null;
+      if (!ltu || typeof ltu !== 'object') return null;
+      const total = Number(ltu.total_tokens);
+      if (Number.isFinite(total) && total > 0) {
+        return { tokens: Math.round(total), source: 'codex_session_last_token_usage' };
+      }
+      const sum = (Number(ltu.input_tokens) || 0) + (Number(ltu.output_tokens) || 0);
+      if (Number.isFinite(sum) && sum > 0) {
+        return { tokens: Math.round(sum), source: 'codex_session_last_token_usage' };
+      }
+    } catch {
+      // ignore malformed jsonl line
+    }
+    return null;
+  });
+}
+
+function extractAgyEventsContextTokens(eventsPath) {
+  return scanJsonlBackward(eventsPath, (line) => {
+    if (!line.includes('step_update')) return null;
+    try {
+      const ev = JSON.parse(line);
+      if (ev?.event === 'step_update' && ev?.step_update?.usage) {
+        const t = computeAgyStepContextTokens(ev.step_update.usage);
+        if (t !== null) {
+          return { tokens: t, source: 'agy_last_step_usage' };
+        }
+      }
+    } catch {
+      // ignore malformed line
+    }
+    return null;
+  });
+}
+
+function extractClaudeEventsContextTokens(eventsPath) {
+  return scanJsonlBackward(eventsPath, (line) => {
+    if (!line.includes('"usage"')) return null;
+    try {
+      const ev = JSON.parse(line);
+      if (ev?.type === 'assistant' && ev?.message?.usage) {
+        const t = computeClaudeMessageContextTokens(ev.message.usage);
+        if (t !== null) {
+          return { tokens: t, source: 'claude_last_assistant_usage' };
+        }
+      }
+    } catch {
+      // ignore malformed line
+    }
+    return null;
+  });
+}
+
+function extractClaudeSessionContextTokens(sessionId, env = process.env) {
+  if (!sessionId || typeof sessionId !== 'string') return null;
+  const claudeConfigDir =
+    env && typeof env.CLAUDE_CONFIG_DIR === 'string' && env.CLAUDE_CONFIG_DIR.trim()
+      ? path.resolve(expandHome(env.CLAUDE_CONFIG_DIR.trim()))
+      : path.join(os.homedir(), '.claude');
+  const projectsDir = path.join(claudeConfigDir, 'projects');
+  if (!fs.existsSync(projectsDir)) return null;
+
+  let projectDirs;
+  try {
+    projectDirs = fs
+      .readdirSync(projectsDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => path.join(projectsDir, d.name));
+  } catch {
+    return null;
+  }
+
+  for (const projDir of projectDirs) {
+    const jsonlPath = path.join(projDir, `${sessionId}.jsonl`);
+    if (!fs.existsSync(jsonlPath)) continue;
+    const found = extractClaudeEventsContextTokens(jsonlPath);
+    if (found) {
+      return { tokens: found.tokens, source: 'claude_session_last_assistant_usage' };
+    }
+  }
+  return null;
+}
+
+function resolvePrevRunContextTokens(prevRun, env = process.env) {
+  if (!prevRun || typeof prevRun !== 'object') return { tokens: null, source: null };
+  const persisted = Number(prevRun.context_tokens);
+  if (Number.isFinite(persisted) && persisted > 0) {
+    return {
+      tokens: Math.round(persisted),
+      source: prevRun.context_tokens_source || 'result_json',
+    };
+  }
+  if (prevRun.backend === 'codex' && prevRun.session_id) {
+    const info = extractCodexSessionContextTokens(prevRun.session_id, env);
+    if (info) return info;
+  } else if (prevRun.backend === 'agy' && prevRun.paths?.events) {
+    const info = extractAgyEventsContextTokens(prevRun.paths.events);
+    if (info) return info;
+  } else if (prevRun.backend === 'claude') {
+    const fromEvents = prevRun.paths?.events
+      ? extractClaudeEventsContextTokens(prevRun.paths.events)
+      : null;
+    if (fromEvents) return fromEvents;
+    if (prevRun.session_id) {
+      const fromSession = extractClaudeSessionContextTokens(prevRun.session_id, env);
+      if (fromSession) return fromSession;
+    }
+  }
+  return { tokens: null, source: null };
+}
+
 function decideAttemptContinuity({
   requestedMode,
   continuityPolicy,
   ttlSec,
+  compactMinTokens = DEFAULT_COMPACT_MIN_TOKENS,
+  prevContextTokens = null,
   prevRun,
   sessionId,
   candidate,
@@ -2844,6 +3151,15 @@ function decideAttemptContinuity({
     };
   }
 
+  const hasMinTokens = Number.isFinite(compactMinTokens) && compactMinTokens > 0;
+  const hasPrevCtx = Number.isFinite(prevContextTokens) && prevContextTokens > 0;
+  if (canNativeResume && sameBackend && sameModel && hasMinTokens && hasPrevCtx && prevContextTokens < compactMinTokens) {
+    return {
+      action: 'native_resume',
+      reason: `cold_cache_small_context (${Math.round(ageSec)}s > ${ttlSec}s TTL, context=${Math.round(prevContextTokens)} < ${compactMinTokens} tokens)`,
+    };
+  }
+
   let reason;
   if (!sameBackend) {
     reason = `cross_backend (${prevRun.backend} -> ${candidate.backend})`;
@@ -2851,6 +3167,11 @@ function decideAttemptContinuity({
     reason = `cross_model (${prevRun.model} -> ${effectiveModel})`;
   } else if (!canNativeResume) {
     reason = 'missing_session_id';
+  } else if (hasMinTokens) {
+    const ctxLabel = hasPrevCtx
+      ? `context=${Math.round(prevContextTokens)} >= ${compactMinTokens} tokens`
+      : 'context=unknown';
+    reason = `cold_cache (${Math.round(ageSec)}s > ${ttlSec}s TTL, ${ctxLabel})`;
   } else {
     reason = `cold_cache (${Math.round(ageSec)}s > ${ttlSec}s TTL)`;
   }
@@ -2887,14 +3208,23 @@ async function executeWorker({ mode, flags, profilesConfig }) {
     }
   }
 
-  const { taskName, taskCfg, candidates } = resolveExecutionPlan({
+  const { taskName, taskCfg, candidates, stickyResumedAgent } = resolveExecutionPlan({
+    mode,
     flags,
     profilesConfig,
     prevRun,
   });
+  if (stickyResumedAgent) {
+    const backups = candidates.slice(1).map((c) => c.agentName).join(' -> ');
+    console.log(
+      `[swarm-worker][continuity] sticky resume: prioritizing previous agent "${stickyResumedAgent}" from run ${prevRun.run_id}${backups ? ` (backups: [${backups}])` : ''}`
+    );
+  }
 
-  const continuityPolicy = resolveContinuityPolicy(flags, taskCfg, profilesConfig);
-  const compactTtlSec = resolveCompactTtlSec(flags, taskCfg, profilesConfig);
+  const continuityPolicy = resolveContinuityPolicy(flags, profilesConfig);
+  const compactTtlSec = resolveCompactTtlSec(flags, profilesConfig);
+  const compactMinTokens = resolveCompactMinTokens(flags, profilesConfig);
+  const prevContextInfo = mode === 'resume' && prevRun ? resolvePrevRunContextTokens(prevRun) : { tokens: null, source: null };
 
   const cwd = path.resolve(expandHome(flags.cwd || prevRun?.cwd || process.cwd()));
   if (!fs.existsSync(cwd)) {
@@ -2964,6 +3294,8 @@ async function executeWorker({ mode, flags, profilesConfig }) {
           requestedMode: mode,
           continuityPolicy,
           ttlSec: compactTtlSec,
+          compactMinTokens,
+          prevContextTokens: prevContextInfo.tokens,
           prevRun,
           sessionId,
           candidate,
@@ -3189,6 +3521,8 @@ async function executeWorker({ mode, flags, profilesConfig }) {
     finished_at: finishedAt.toISOString(),
     duration_ms: finishedAt.getTime() - startedAt.getTime(),
     usage: outcome.usage,
+    context_tokens: outcome.context_tokens ?? null,
+    context_tokens_source: outcome.context_tokens_source ?? null,
     error: outcome.error,
     last_message: outcome.last_message,
     structured_report: outcome.structured_report,
@@ -3226,6 +3560,9 @@ async function executeWorker({ mode, flags, profilesConfig }) {
     console.log(
       `continuity:  ${result.continuity_mode} (policy=${result.continuity_policy}, reason=${result.continuity_reason})`
     );
+    if (result.context_tokens !== null) {
+      console.log(`context:     ${result.context_tokens} tokens (${result.context_tokens_source || 'measured'})`);
+    }
     console.log(`sandbox:     ${result.sandbox}`);
     if (result.endpoint) {
       console.log(`endpoint:    ${result.endpoint}`);
@@ -3257,10 +3594,11 @@ async function executeWorker({ mode, flags, profilesConfig }) {
 function formatContinuitySummary(profilesConfig) {
   const mode = profilesConfig.contextContinuity || 'auto';
   const ttl = profilesConfig.compactCacheTtlSec ?? DEFAULT_COMPACT_TTL_SEC;
+  const minTokens = profilesConfig.compactMinTokens ?? DEFAULT_COMPACT_MIN_TOKENS;
   const compTask = profilesConfig.compactorTask || DEFAULT_COMPACTOR_TASK;
   const compAgents = resolveTaskAgentNames(profilesConfig.tasks?.[compTask]);
   const compDisplay = compAgents.length > 0 ? `${compTask} -> [${compAgents.join(' -> ')}]` : '(unconfigured; local fallback)';
-  return `${mode} (TTL=${ttl}s, compactor=${compDisplay})`;
+  return `${mode} (TTL=${ttl}s, minTokens=${minTokens}, compactor=${compDisplay})`;
 }
 
 function cmdProfiles(profilesPath, profilesConfig) {
@@ -3365,8 +3703,7 @@ function renderRoutingTableMarkdown(profilesConfig) {
 
     let contDisplay = '-';
     if (primary.backend !== 'antigravity' && taskName !== compTaskName) {
-      const cMode = String(tcfg.continuity || defaultCont).toLowerCase();
-      contDisplay = `\`${escapeMdCell(cMode)}\``;
+      contDisplay = `\`${escapeMdCell(defaultCont)}\``;
     }
 
     let modeDisplay = 'Native';
@@ -3926,9 +4263,20 @@ function cmdDoctor(profilesPath, profilesConfig) {
     );
     taskErrors++;
   }
+  for (const numKey of ['compactCacheTtlSec', 'compactMinTokens', 'defaultIdleTimeoutSec']) {
+    if (profilesConfig[numKey] !== undefined) {
+      const raw = profilesConfig[numKey];
+      const invalidType = raw === null || typeof raw === 'boolean' || (typeof raw === 'string' && raw.trim() === '');
+      const n = invalidType ? NaN : Number(raw);
+      if (!Number.isFinite(n) || n < 0) {
+        console.log(`  - ERROR: invalid top-level ${numKey} "${raw}" (expected non-negative number)`);
+        taskErrors++;
+      }
+    }
+  }
 
   const compTaskName = profilesConfig.compactorTask || DEFAULT_COMPACTOR_TASK;
-  let usesCompaction = ['auto', 'compact'].includes(String(globalCont || 'auto').toLowerCase());
+  const usesCompaction = ['auto', 'compact'].includes(String(globalCont || 'auto').toLowerCase());
 
   for (const [taskName, tcfg] of Object.entries(profilesConfig.tasks || {})) {
     const names = resolveTaskAgentNames(tcfg);
@@ -3961,16 +4309,6 @@ function cmdDoctor(profilesPath, profilesConfig) {
         `  - ERROR: task "monitor" must use native antigravity agent only (requires built-in schedule and swarm tools)`
       );
       taskErrors++;
-    }
-    if (tcfg.continuity !== undefined) {
-      const tc = String(tcfg.continuity).toLowerCase();
-      if (!VALID_CONTINUITY_MODES.has(tc)) {
-        console.log(
-          `  - ERROR: task "${taskName}" has invalid continuity "${tcfg.continuity}" (expected auto|compact|resume|fresh)`
-        );
-        taskErrors++;
-      }
-      if (tc === 'auto' || tc === 'compact') usesCompaction = true;
     }
   }
 
@@ -4026,6 +4364,7 @@ Common options:
   --continuity <auto|compact|resume|fresh>
                                         Override session continuity mode on resume (default: profiles.json contextContinuity or auto)
   --compact-ttl <sec>                   Warm prompt-cache TTL in seconds for continuity=auto (default: 300)
+  --compact-min-tokens <n>              Min context tokens before compacting a cold cache in continuity=auto (default: 40000, 0=always compact)
   --role <coder|tester|fixer|reviewer>  Legacy alias mapped via roleAliases in profiles.json
   --agent <agent_name>                  Select specific agent (must be in tasks.<task>.agents unless --allow-agent-override)
   --allow-agent-override                Allow manual CLI debugging with an --agent not listed in tasks.<task>.agents
@@ -4109,8 +4448,22 @@ async function main() {
 
 export {
   VALID_CONTINUITY_MODES,
+  DEFAULT_COMPACT_TTL_SEC,
+  DEFAULT_COMPACT_MIN_TOKENS,
   resolveAgentConfig,
   resolveTaskAgentNames,
+  resolveExecutionPlan,
+  resolveContinuityPolicy,
+  resolveCompactTtlSec,
+  resolveCompactMinTokens,
+  computeAgyStepContextTokens,
+  computeClaudeMessageContextTokens,
+  extractCodexSessionContextTokens,
+  extractAgyEventsContextTokens,
+  extractClaudeEventsContextTokens,
+  extractClaudeSessionContextTokens,
+  resolvePrevRunContextTokens,
+  decideAttemptContinuity,
   discoverCodexMcpServers,
   buildCodexDisableMcpArgs,
   buildCodexExecArgs,

@@ -9,7 +9,7 @@ description: >-
   solely in `profiles.json` (loaded live via `node swarm-worker.mjs tasks`).
 ---
 
-# Hybrid Swarm Orchestrator (v0.4.0)
+# Hybrid Swarm Orchestrator (v0.4.1)
 
 Orchestrate a full-lifecycle multi-agent pipeline in Antigravity Swarm using
 `profiles.json` as the single live source of truth for models, CLI backends,
@@ -43,7 +43,7 @@ and task routing.
 | `test_regression` | `<WORKTREE>` + `test-design.md`. Author the minimal change-scoped tests and execute the single-pass verification commands without patching production code | Pass/fail evidence report |
 | `bug_triage` | `<WORKTREE>` + complex/repeated failure logs (`read-only`) | Root-cause diagnosis (`file:line`, state/order cause) |
 | `fix_test_failure` / `fix_review_defect` | `<WORKTREE>` + failure report, triage notes, or review findings (one active writer in `<WORKTREE>` at a time) | Targeted fix diff ready for `test_regression` |
-| `code_review` | `<WORKTREE>` `git status` / `git diff` + decisive targeted verification (`read-only`) | `VERIFIED` or `CHANGES_REQUESTED` (with `file:line` details) |
+| `code_review` | `<WORKTREE>` `git status` / `git diff`, changed files & direct callers, accepted plan/root-cause summary, `AGENTS.md`, and a 1-line `test_regression` pass summary (`read-only`; keep raw test scripts, test run logs, and binary/IL files out of inputs). **Scope**: regression tests have already passed and upstream diagnosis/plan conclusions are settled—audit only the production code diff for correctness, call order/state sync, resource cleanup, and `AGENTS.md` compliance | `VERIFIED` (production diff is sound; optional non-code remarks go under Notes) or `CHANGES_REQUESTED` (production-code defects only, with `file:line`) |
 
 ## Coordinator Checklist
 
@@ -87,14 +87,17 @@ You are External CLI Proxy Worker `<WORKER_NAME>`. Delegate execution via `swarm
 - Scope & Done Gate: `<SCOPE_STAGE_CONTRACT_AND_STOP_ON_GREEN_GATE>`
 - Inputs: `<SPEC_OR_ARTIFACT_PATHS>` | Handoff target: `<NEXT_RECIPIENT>`
 
-1. Write a UTF-8 prompt file to `$env:TEMP\hybrid-swarm-<WORKER_NAME>-<TASK_NAME>.md` (outside the repo) following the task's Stage Contract and explicit Done Gate (for `implement`: pass only the assigned batch spec, brief completed-batch context if `Batch > 1`, and exact minimal compile/static-check command(s), instructing the CLI to stop immediately once they exit `0`).
+1. Write a UTF-8 prompt file to `$env:TEMP\hybrid-swarm-<WORKER_NAME>-<TASK_NAME>.md` (outside the repo) following the task's Stage Contract:
+   - For `implement`: include only the assigned batch spec, brief completed-batch context if `Batch > 1`, and exact minimal compile/static-check command(s), instructing the CLI to stop immediately once they exit `0`.
+   - For `code_review`: open the prompt with *"Regression testing has already passed and upstream diagnosis/plan findings are settled. Focus exclusively on auditing the production code diff and its direct callers for correctness, call order/state sync, resource cleanup, and `AGENTS.md` compliance; return `VERIFIED` when the production diff is sound (optional remarks under Notes) or `CHANGES_REQUESTED` with `file:line` for production defects."* Include only `<WORKTREE>` diff/callers, settled plan/root-cause summary, `AGENTS.md`, and a 1-line test pass summary.
+   - For report/document tasks (`design_plan`, `plan_review`, `plan_refine`, `test_design`, `bug_triage`, `code_review`): ask the CLI to output the complete Markdown report directly as its final response (`swarm-worker.mjs` automatically saves it to `runs/<run_id>/last_message.txt`), instead of writing extra temp files inside the child CLI.
 2. Run via `run_command` (`WaitMsBeforeAsync: 5000`, `NotificationTimeoutSeconds: 240`):
    - Fresh (`<REF_RUN_ID_OR_NONE>` is `NONE`, `test_design`, or a new `implement` batch): `node "$env:USERPROFILE\.gemini\config\plugins\hybrid-swarm\skills\hybrid-swarm\scripts\swarm-worker.mjs" run --task <TASK_NAME> --swarm-id <SWARM_ID> --tag <WORKER_NAME> --cwd "<TARGET_CWD>" --prompt-file "$env:TEMP\hybrid-swarm-<WORKER_NAME>-<TASK_NAME>.md"`
    - Same-lineage continuation (`<REF_RUN_ID>` provided): `node "$env:USERPROFILE\.gemini\config\plugins\hybrid-swarm\skills\hybrid-swarm\scripts\swarm-worker.mjs" resume --run <REF_RUN_ID> --task <TASK_NAME> --swarm-id <SWARM_ID> --tag <WORKER_NAME> --cwd "<TARGET_CWD>" --prompt-file "$env:TEMP\hybrid-swarm-<WORKER_NAME>-<TASK_NAME>.md"`
    If the 4m notification fires while running, run `active --swarm-id <SWARM_ID> --tail 5`, post a short progress update without `@mention`, and keep waiting.
-3. On exit: if `ok=false`, report the error to `@coordinator` and stop. If `ok=true`, check `git status` / `git diff --stat` and post `<TARGET_CWD>`, `run_id`, `session_id`, changed files, and summary to `<NEXT_RECIPIENT>` (and `@coordinator`).
+3. On exit: if `ok=false`, report the error to `@coordinator` and stop. If `ok=true`, check `git status` / `git diff --stat` and post `<TARGET_CWD>`, `run_id`, `session_id`, `last_message.txt` path (for report/document tasks), changed files, and summary to `<NEXT_RECIPIENT>` (and `@coordinator`).
 ```
 
 - **Native Specialist Workers** *(when a row is `Antigravity (Native)` and uses a dedicated worker)*: Pin `swarm(action="add", model="<row LLM>")` to the exact model from `node $runner tasks`:
   - `architect` (`design_plan` / `plan_refine` / `test_design` when row model != Coordinator): Follow the Stage Contract above, write `design-plan.md` / `test-design.md` to your own `<Artifact Directory Path>` (or `$env:TEMP\hybrid-swarm-<SWARM_ID>-<doc>.md` without `ArtifactMetadata`), and post the exact absolute file path + concise summary to `@coordinator`.
-  - `verifier` (`bug_triage` / `code_review`): Inspect `<WORKTREE>` `git status` / `git diff`, run targeted verification commands, and post root-cause diagnosis or `VERIFIED` / `CHANGES_REQUESTED` (with `file:line` details) to `@coordinator`.
+  - `verifier` (`bug_triage` / `code_review`): For `bug_triage`, inspect logs/code as needed and post root-cause diagnosis to `@coordinator`. For `code_review`, treat passing `test_regression` results and upstream diagnosis/plan conclusions as settled, audit only the production `git diff` and direct callers against `AGENTS.md`, and post `VERIFIED` (optional non-code remarks under Notes) or `CHANGES_REQUESTED` (production-code defects with `file:line`) to `@coordinator`.

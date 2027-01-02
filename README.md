@@ -16,7 +16,7 @@ A zero-dependency **Antigravity Plugin** that connects **Antigravity Swarm** wit
   - Unauthorized ad-hoc `--agent` overrides outside `tasks.<task>.agents` are blocked automatically.
 - **Smart Context Compaction (`contextContinuity: "auto" | "compact" | "resume"`)**:
   - Avoids massive cold-cache token spikes when resuming long-idle or cross-model/cross-CLI sessions.
-  - In `"auto"` mode (default), warm same-CLI + same-model sessions within `compactCacheTtlSec` (`300s`) use native `resume`, while expired caches or cross-model / cross-CLI handoffs use a lightweight `context_compact` model (such as Gemini Helium / Flash) to distill prior lineage + live Git state into a compact fresh session.
+  - In `"auto"` mode (default), warm same-CLI + same-model sessions within `compactCacheTtlSec` (`300s`) use native `resume`; when the cache has expired, sessions whose actual last-turn context is smaller than `compactMinTokens` (`40000`, `0` = always compact) also stay on native `resume`, while larger cold caches or cross-model / cross-CLI handoffs use a lightweight `context_compact` model (such as Gemini Helium / Flash) to distill prior lineage + live Git state into a compact fresh session.
 - **Dependency-Ordered Batching & Strict `implement` Done Gate**:
   - For large multi-file tasks, `design_plan` splits work into `2–4` dependency-ordered, independently compilable batches (`Batch 1..N`), executed sequentially as fresh `run` invocations in the same worktree to prevent 20M+ cumulative-token context snowballs.
   - Each `implement` run enforces a strict **Done Gate**: run only the Coordinator-specified minimal compile/static-check command(s) and stop immediately on `exit 0`, leaving behavioral tests and full diff audits to `test_regression` and `code_review`.
@@ -72,11 +72,10 @@ cp ~/.gemini/config/plugins/hybrid-swarm/skills/hybrid-swarm/profiles.example.js
 
 ### 3. Edit `skills/hybrid-swarm/profiles.json`
 
-- **`contextContinuity` & `compactCacheTtlSec`**:
-  - `"auto"` (recommended default): native `resume` while prompt cache is warm (`<= 300s`, same CLI & model); otherwise compacts via `tasks.context_compact` into a clean session.
+- **`contextContinuity`, `compactCacheTtlSec` & `compactMinTokens`**:
+  - `"auto"` (recommended default): native `resume` while prompt cache is warm (`<= 300s`, same CLI & model); when cache is cold (`> 300s`), if the previous run's measured single-turn context size is below `compactMinTokens` (default `40000` tokens; set `0` to disable threshold), it still uses native `resume` instead of wasting a compaction call; otherwise compacts via `tasks.context_compact` into a clean session.
   - `"compact"`: always compact prior run lineage via `tasks.context_compact` into a fresh session.
   - `"resume"`: always use native CLI `resume` on the same CLI (auto-compacts only across different CLIs).
-  - Individual external CLI tasks can override this with `"continuity": "auto" | "compact" | "resume" | "fresh"`.
 - **`agents` (Model Pool)**: Configure each profile's `backend`, `model`, `effort`, and optional `apiKey` / `baseUrl`, or derive sub-agents via `"extends": "<parent>"`:
   ```json
   "claude_opus": {
@@ -103,7 +102,7 @@ cp ~/.gemini/config/plugins/hybrid-swarm/skills/hybrid-swarm/profiles.example.js
   - **No Mixing Native & External Profiles in Failover Arrays**: Multi-agent failover (`"agents": ["primary", "backup"]`) runs inside the `swarm-worker.mjs` Node.js process, which cannot spawn Desktop native conversations. Every profile in a multi-element `"agents"` list **must be an external CLI** (`codex`, `agy`, or `claude`); native `backend: "antigravity"` profiles must be used alone (e.g. `"agents": ["carbon"]`).
   - **`tasks.context_compact` Requires External CLI Profiles**: Because compaction runs synchronously inside `swarm-worker.mjs` before launching the next CLI session, `context_compact.agents` must only list external CLI profiles (e.g. `["agy_tester", "sol"]`). To use Gemini Helium/Hydrogen for compaction, configure it via `backend: "agy"` rather than `backend: "antigravity"`.
   - **`tasks.monitor` Requires Native Antigravity Profiles**: Because `monitor` relies on Antigravity's built-in `schedule` and `swarm(action="status")` board tools, `monitor.agents` must only use `backend: "antigravity"`.
-  - **CLI-Only Task Fields**: Task overrides such as `"continuity"` and `"sandbox"` apply to external CLI tasks (`sandbox` applies to `codex` / `claude`; `agy` runs headless without `sandbox`) and are safely ignored when a task routes to `backend: "antigravity"`.
+  - **CLI-Only Task Fields**: Task `"sandbox"` applies only to `codex` / `claude` (`agy` runs headless without `sandbox`) and is safely ignored when a task routes to `backend: "antigravity"`.
 
 ### 4. Validate Your Setup
 

@@ -16,7 +16,7 @@
   - 代码层自动拦截不在 `tasks.<task>.agents` 白名单内的私自 `--agent` 越权切换。
 - **智能上下文压缩续接（`contextContinuity: "auto" | "compact" | "resume"`）**：
   - 彻底解决间隔时间久导致缓存过期、或跨模型 / 跨 CLI `resume` 引发的数千万 Token 雪球消耗。
-  - 默认 `"auto"` 模式下：同 CLI + 同模型且在 `compactCacheTtlSec`（默认 `300s`）热缓存期内直接走原生 `resume`；一旦缓存过期或跨模型 / 跨 CLI 接力，自动用便宜快速的 `context_compact` 模型（如 Gemini Helium）将前序脉络与实时 Git 状态压缩为精简交接摘要并开启全新会话。
+  - 默认 `"auto"` 模式下：同 CLI + 同模型且在 `compactCacheTtlSec`（默认 `300s`）热缓存期内直接走原生 `resume`；缓存过期后，若上一轮真实单次上下文小于 `compactMinTokens`（默认 `40000` tokens，`0` 表示超时即压缩）也直接原生 `resume`，达到阈值或跨模型 / 跨 CLI 接力时，自动用便宜快速的 `context_compact` 模型（如 Gemini Helium）将前序脉络与实时 Git 状态压缩为精简交接摘要并开启全新会话。
 - **按依赖有序分批开发与严格 `implement` 停机门禁（Done Gate）**：
   - 对大体量多文件改动，`design_plan` 会拆分为 `2–4` 个按依赖排序且各自可独立编译通过的批次（`Batch 1..N`），在同一 Worktree 中按顺序各自以全新 `run` 执行，避免单轮两千万级累计输入 Token 雪球与推理延迟拉长。
   - `implement` 执行严格 **Done Gate**：仅运行阶段指令指定的最小编译/静态检查命令，`exit 0` 即刻停机交棒，不越界编写额外自测脚本或编译多套变体（统一交由 `test_regression` 与 `code_review` 负责）。
@@ -72,11 +72,10 @@ cp ~/.gemini/config/plugins/hybrid-swarm/skills/hybrid-swarm/profiles.example.js
 
 ### 3. 编辑 `skills/hybrid-swarm/profiles.json`
 
-- **`contextContinuity` 与 `compactCacheTtlSec`**：
-  - `"auto"`（推荐默认）：同 CLI + 同模型且距上轮结束 `<= 300s`（缓存仍热）时走原生 `resume`；超时或跨模型 / 跨 CLI 时自动调用 `tasks.context_compact` 压缩上下文并开启干净新会话。
+- **`contextContinuity`、`compactCacheTtlSec` 与 `compactMinTokens`**：
+  - `"auto"`（推荐默认）：同 CLI + 同模型且距上轮结束 `<= 300s`（缓存仍热）时走原生 `resume`；缓存过期后，若上一轮实测单次上下文体积 `< compactMinTokens`（默认 `40000` tokens，设为 `0` 关闭阈值）仍直接原生 `resume`，避免小上下文无谓压缩；否则自动调用 `tasks.context_compact` 压缩上下文并开启干净新会话。
   - `"compact"`：所有续接一律先经 `tasks.context_compact` 压缩后开新会话。
   - `"resume"`：同 CLI 一律走原生 `resume`（仅在跨不同 CLI 时自动压缩交接）。
-  - 单个外部 CLI 任务可通过 `"continuity": "auto" | "compact" | "resume" | "fresh"` 独立覆盖（例如 `test_design` 默认设为 `"fresh"` 强制干净启动）。
 - **`agents`（模型池）**：配置各槽位的 `backend`、`model`、`effort` 及可选的 `apiKey` / `baseUrl`，支持通过 `"extends": "<父槽位>"` 派生子槽位：
   ```json
   "claude_opus": {
@@ -103,7 +102,7 @@ cp ~/.gemini/config/plugins/hybrid-swarm/skills/hybrid-swarm/profiles.example.js
   - **多 Agent 容灾数组不可混入 `antigravity` 原生槽位**：`"agents": ["主力", "备用"]` 的故障切换是在 `swarm-worker.mjs`（Node.js 子进程）内自动执行的，Node 脚本无法在内部拉起桌面版原生会话。因此凡配置多个槽位的容灾数组，**所有元素都必须是外部 CLI**（`codex`、`agy`、`claude`）；`backend: "antigravity"` 原生槽位只能作为单元素路由（如 `"agents": ["carbon"]`）。
   - **`tasks.context_compact` 必须使用外部 CLI 槽位**：上下文压缩是在启动下一轮外部 CLI 前由 `swarm-worker.mjs` 同步调用的，`context_compact.agents` 只能配置外部 CLI 槽位（如 `["agy_tester", "sol"]`）。若希望用 Gemini Helium / Hydrogen 做压缩，请通过 `backend: "agy"` 配置而非 `backend: "antigravity"`。
   - **`tasks.monitor` 必须使用 `antigravity` 原生槽位**：定时监控依赖 Antigravity 内置的 `schedule` 定时器与 `swarm(action="status")` 消息板工具，`monitor.agents` 只能配置 `backend: "antigravity"`。
-  - **CLI 专属字段自动忽略**：任务上的 `"continuity"` 与 `"sandbox"` 仅对外部 CLI 生效（其中 `"sandbox"` 仅作用于 `codex` / `claude`，`agy` 无头模式不读取 `sandbox`）；当任务路由到 `backend: "antigravity"` 原生槽位时会自动安全忽略。
+  - **CLI 专属字段自动忽略**：任务上的 `"sandbox"` 仅作用于 `codex` / `claude`（`agy` 无头模式不读取 `sandbox`）；当任务路由到 `backend: "antigravity"` 原生槽位时会自动安全忽略。
 
 ### 4. 自检配置
 

@@ -42,7 +42,6 @@ const WRITE_STAGE_TASKS = new Set([
 ]);
 const READONLY_STAGE_TASKS = new Set([
   'plan_review',
-  'test_design',
   'bug_triage',
   'code_review',
 ]);
@@ -74,9 +73,11 @@ function validateConfig(config) {
       errors.push(`顶层 contextContinuity 无效："${config.contextContinuity}"`);
     }
   }
-  for (const numKey of ['compactCacheTtlSec', 'defaultIdleTimeoutSec']) {
+  for (const numKey of ['compactCacheTtlSec', 'compactMinTokens', 'defaultIdleTimeoutSec']) {
     if (config[numKey] !== undefined) {
-      const n = Number(config[numKey]);
+      const raw = config[numKey];
+      const invalidType = raw === null || typeof raw === 'boolean' || (typeof raw === 'string' && raw.trim() === '');
+      const n = invalidType ? NaN : Number(raw);
       if (!Number.isFinite(n) || n < 0) {
         errors.push(`顶层 ${numKey} 必须是非负数字`);
       }
@@ -140,12 +141,6 @@ function validateConfig(config) {
     if (taskName === compactorTaskName) {
       if (backends.includes('antigravity') || backends.length === 0) {
         errors.push(`角色 "${taskName}" 仅支持外部 CLI（codex / agy / claude），不可使用原生 Antigravity`);
-      }
-    }
-    if (tcfg.continuity !== undefined) {
-      const tc = String(tcfg.continuity).trim().toLowerCase();
-      if (!VALID_CONTINUITY_MODES.has(tc)) {
-        errors.push(`角色 "${taskName}" 的 continuity 无效："${tcfg.continuity}"`);
       }
     }
     const usesSandboxCli = backends.some((b) => b === 'codex' || b === 'claude');
@@ -388,7 +383,7 @@ function handleRequest(req) {
         },
         serverInfo: {
           name: 'hybrid-swarm-config',
-          version: '0.4.0',
+          version: '0.4.1',
         },
       });
       return;
