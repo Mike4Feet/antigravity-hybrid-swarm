@@ -58,6 +58,209 @@ const AGENT_GROUPS = [
   { id: 'claude', label: 'Claude Code CLI', accent: '#fb923c' },
 ];
 
+const WORKFLOW_CATEGORIES = [
+  {
+    id: 'plan',
+    label: '方案编写',
+    tag: '#plan',
+    accent: 'var(--phase-design)',
+    desc: '聚焦需求分析、架构方案与可选的独立方案评审/测试清单，不修改仓库生产代码。',
+  },
+  {
+    id: 'dev',
+    label: '功能开发',
+    tag: '#dev',
+    accent: 'var(--phase-dev)',
+    desc: '新功能实现、模块扩展或重构，按体量裁剪前置设计与测试/评审最大轮次。',
+  },
+  {
+    id: 'fix',
+    label: 'BUG 修复',
+    tag: '#fix',
+    accent: 'var(--phase-verify)',
+    desc: '缺陷定位与定向修复，支持失败按需定位或前置必跑 bug_triage 根因排查。',
+  },
+];
+
+const WORKFLOW_TIER_META = {
+  s: { short: 'S', label: '小型 (S)', cls: 'tier-s' },
+  m: { short: 'M', label: '中型 (M)', cls: 'tier-m' },
+  l: { short: 'L', label: '大型 (L)', cls: 'tier-l' },
+  custom: { short: '自定义', label: '自定义', cls: 'tier-custom' },
+};
+
+const WORKFLOW_ID_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const RESERVED_WORKFLOW_IDS = new Set(['plan', 'dev', 'fix', 'auto', 'a']);
+const VALID_WORKFLOW_CATEGORY_SET = new Set(['plan', 'dev', 'fix']);
+const VALID_WORKFLOW_TIER_SET = new Set(['s', 'm', 'l', 'custom']);
+const VALID_BUG_TRIAGE_SET = new Set(['off', 'on_demand', 'always']);
+const PRESET_LIMIT_OPTIONS = [1, 2, 3, 4, 5, 8, 10];
+
+const DEFAULT_WORKFLOWS = {
+  'plan-s': {
+    label: '小型（快速草案）',
+    category: 'plan',
+    tier: 's',
+    enabled: true,
+    when: '单模块轻量设计或思路草拟，直出方案不跑独立评审',
+    stages: {
+      bugTriage: 'off',
+      designPlan: true,
+      planReview: false,
+      testDesign: false,
+      implement: false,
+      testRegression: false,
+      codeReview: false,
+      monitor: false,
+    },
+    limits: { planReview: null, testRegression: null, codeReview: null },
+  },
+  'plan-m': {
+    label: '中型（单轮审定）',
+    category: 'plan',
+    tier: 'm',
+    enabled: true,
+    when: '常规功能方案设计，经 1 轮独立评审与修订定稿即收尾',
+    stages: {
+      bugTriage: 'off',
+      designPlan: true,
+      planReview: true,
+      testDesign: false,
+      implement: false,
+      testRegression: false,
+      codeReview: false,
+      monitor: false,
+    },
+    limits: { planReview: 1, testRegression: null, codeReview: null },
+  },
+  'plan-l': {
+    label: '大型（深度评审 + 测试清单）',
+    category: 'plan',
+    tier: 'l',
+    enabled: true,
+    when: '跨模块架构、协议变更或高风险改造方案，评审至无缺陷并同步产出最小测试清单',
+    stages: {
+      bugTriage: 'off',
+      designPlan: true,
+      planReview: true,
+      testDesign: true,
+      implement: false,
+      testRegression: false,
+      codeReview: false,
+      monitor: false,
+    },
+    limits: { planReview: null, testRegression: null, codeReview: null },
+  },
+  'dev-s': {
+    label: '小型（轻量直改）',
+    category: 'dev',
+    tier: 's',
+    enabled: true,
+    when: '<=2 个文件、边界清晰的小功能或局部调整，跳过方案与测试清单直奔开发',
+    stages: {
+      bugTriage: 'on_demand',
+      designPlan: false,
+      planReview: false,
+      testDesign: false,
+      implement: true,
+      testRegression: true,
+      codeReview: true,
+      monitor: false,
+    },
+    limits: { planReview: 1, testRegression: 2, codeReview: 1 },
+  },
+  'dev-m': {
+    label: '中型（标准开发）',
+    category: 'dev',
+    tier: 'm',
+    enabled: true,
+    when: '单仓多文件（约 3-8 个文件）常规需求，产出方案与测试清单后开发，省去多轮方案评审',
+    stages: {
+      bugTriage: 'on_demand',
+      designPlan: true,
+      planReview: false,
+      testDesign: true,
+      implement: true,
+      testRegression: true,
+      codeReview: true,
+      monitor: true,
+    },
+    limits: { planReview: 1, testRegression: 3, codeReview: 1 },
+  },
+  'dev-l': {
+    label: '大型（全链路开发）',
+    category: 'dev',
+    tier: 'l',
+    enabled: true,
+    when: '跨模块/跨层架构、协议扩展或多批次大体量开发，执行完整评审与回归闭环',
+    stages: {
+      bugTriage: 'on_demand',
+      designPlan: true,
+      planReview: true,
+      testDesign: true,
+      implement: true,
+      testRegression: true,
+      codeReview: true,
+      monitor: true,
+    },
+    limits: { planReview: 2, testRegression: null, codeReview: null },
+  },
+  'fix-s': {
+    label: '小型（已知快修）',
+    category: 'fix',
+    tier: 's',
+    enabled: true,
+    when: '根因位置已知或单文件局部小修，跳过前置定位、方案与测试清单快速修复',
+    stages: {
+      bugTriage: 'on_demand',
+      designPlan: false,
+      planReview: false,
+      testDesign: false,
+      implement: true,
+      testRegression: true,
+      codeReview: true,
+      monitor: false,
+    },
+    limits: { planReview: 1, testRegression: 2, codeReview: 1 },
+  },
+  'fix-m': {
+    label: '中型（定位修复）',
+    category: 'fix',
+    tier: 'm',
+    enabled: true,
+    when: '根因未知的常规缺陷，先执行根因定位，跳过方案与测试清单直接修复验证',
+    stages: {
+      bugTriage: 'always',
+      designPlan: false,
+      planReview: false,
+      testDesign: false,
+      implement: true,
+      testRegression: true,
+      codeReview: true,
+      monitor: true,
+    },
+    limits: { planReview: 1, testRegression: 3, codeReview: 1 },
+  },
+  'fix-l': {
+    label: '大型（疑难重修）',
+    category: 'fix',
+    tier: 'l',
+    enabled: true,
+    when: '跨模块状态机、并发时序或协议级疑难缺陷，定位后需先制定并评审修复方案再动刀',
+    stages: {
+      bugTriage: 'always',
+      designPlan: true,
+      planReview: true,
+      testDesign: true,
+      implement: true,
+      testRegression: true,
+      codeReview: true,
+      monitor: true,
+    },
+    limits: { planReview: 1, testRegression: null, codeReview: 2 },
+  },
+};
+
 const TASK_TITLES = {
   design_plan: '方案编写',
   plan_review: '只读方案评审',
@@ -162,6 +365,18 @@ const HELP_COPY = {
     title: '禁用外部 MCP',
     body: '透传 <code>--strict-mcp-config</code>，加速无头启动并避免误触无关 MCP 工具。',
   },
+  wf_tags: {
+    title: '四级短标签与动态升降档',
+    body: '① 不带标签：自动识别大类与档位，执行中可动态升降档；<br/>② <code>#plan</code> / <code>#dev</code> / <code>#fix</code>（或 <code>-a</code>）：锁大类，自动选档并允许动态升降档；<br/>③ <code>#fix-s-a</code>（<code>#&lt;id&gt;-a</code>）：按指定档位起跑，发现体量不符时可动态升降档；<br/>④ <code>#fix-s</code>（<code>#&lt;id&gt;</code>）：全程严格锁定该档位，绝不擅自越界。',
+  },
+  wf_limits: {
+    title: '轮次上限（×N vs ∞）与编译绿灯底线',
+    body: '<code>∞</code> 表示循环修复/评审直到无缺陷；<code>×N</code> 表示该环节最多执行 N 轮。达到 <code>×N</code> 上限时不做主观熔断：只要生产代码<strong>编译/静态检查通过（<code>exit 0</code>）</strong>即合并收尾并如实汇报残余未过项；仅当代码无法编译通过时才阻断合并。',
+  },
+  wf_triage: {
+    title: 'BUG 根因定位模式 (bug_triage)',
+    body: '<code>关</code>：不启动独立定位；<code>失败按需</code>：测试回归连续失败或报错复杂时才拉起定位；<code>前置必跑</code>：开局先做只读根因排查，再进入方案或开发。',
+  },
 };
 
 function helpDot(helpKey, custom = null) {
@@ -235,6 +450,7 @@ const FALLBACK_CONFIG = {
     monitor: { agents: ['helium'], phase: 'ops', intervalSec: 300, description: '每 5 分钟 Swarm 健康监控' },
   },
   roleAliases: { coder: 'implement', tester: 'test_regression', fixer: 'fix_review_defect', reviewer: 'plan_review' },
+  workflows: structuredClone(DEFAULT_WORKFLOWS),
 };
 
 const state = {
@@ -257,6 +473,7 @@ const state = {
   },
   config: structuredClone(FALLBACK_CONFIG),
   editingAgent: null, // { originalId, draftId, draft, claudeAuthMode, showKey }
+  editingWorkflow: null, // { originalId, draftId, draft }
   addingBackupTask: null,
   activePopover: null, // { key, title, body, anchorEl }
   maskSecretsInJson: true,
@@ -411,7 +628,198 @@ function getAllConfigErrors() {
       errors.push(`写入角色 "${tid}" 的沙箱不可为 read-only`);
     }
   }
+
+  errors.push(...getWorkflowsConfigErrors(state.config.workflows));
   return errors;
+}
+
+function normalizeBugTriageUi(val) {
+  if (val === undefined || val === false) return 'off';
+  if (val === true) return 'always';
+  return typeof val === 'string' ? val.trim().toLowerCase() : '';
+}
+
+function validateWorkflowIdUi(wfId) {
+  const id = String(wfId ?? '').trim();
+  if (!id) {
+    return '请填写工作流 ID（如 fix-s、dev-hotfix）';
+  }
+  if (id.length < 2 || id.length > 32 || !WORKFLOW_ID_RE.test(id)) {
+    return `工作流 ID "${id}" 仅支持 2-32 位小写字母、数字和单连字符（如 fix-s、dev-hotfix）`;
+  }
+  if (RESERVED_WORKFLOW_IDS.has(id)) {
+    return `工作流 ID "${id}" 为系统保留大类/关键字（plan / dev / fix / auto / a）`;
+  }
+  if (id.endsWith('-a') || id.endsWith('-auto')) {
+    return `工作流 ID "${id}" 不能以 "-a" 或 "-auto" 结尾（该后缀专用于动态升降档标签 #<id>-a）`;
+  }
+  return null;
+}
+
+function parseWorkflowLimitInput(raw) {
+  if (raw === null || raw === undefined || raw === '' || raw === 'inf') return null;
+  const n = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  if (Number.isInteger(n) && n >= 1 && n <= 99) return n;
+  return NaN;
+}
+
+function normalizeWorkflowUiEntry(raw = {}) {
+  const stages = raw?.stages && typeof raw.stages === 'object' && !Array.isArray(raw.stages) ? raw.stages : {};
+  const limits = raw?.limits && typeof raw.limits === 'object' && !Array.isArray(raw.limits) ? raw.limits : {};
+  const bt = normalizeBugTriageUi(stages.bugTriage);
+  const designPlan = Boolean(stages.designPlan);
+  const implement = Boolean(stages.implement);
+  const normLimit = (v) => {
+    const parsed = parseWorkflowLimitInput(v);
+    return Number.isNaN(parsed) ? v : parsed;
+  };
+  return {
+    label: typeof raw?.label === 'string' ? raw.label.trim() : '',
+    category: VALID_WORKFLOW_CATEGORY_SET.has(String(raw?.category || '').toLowerCase())
+      ? String(raw.category).toLowerCase()
+      : 'dev',
+    tier: VALID_WORKFLOW_TIER_SET.has(String(raw?.tier || '').toLowerCase())
+      ? String(raw.tier).toLowerCase()
+      : 'custom',
+    enabled: raw?.enabled !== false,
+    when: typeof raw?.when === 'string' ? raw.when.trim() : '',
+    stages: {
+      bugTriage: VALID_BUG_TRIAGE_SET.has(bt) ? bt : 'off',
+      designPlan,
+      planReview: designPlan ? Boolean(stages.planReview) : false,
+      testDesign: Boolean(stages.testDesign),
+      implement,
+      testRegression: implement ? Boolean(stages.testRegression) : false,
+      codeReview: implement ? Boolean(stages.codeReview) : false,
+      monitor: Boolean(stages.monitor),
+    },
+    limits: {
+      planReview: normLimit(limits.planReview),
+      testRegression: normLimit(limits.testRegression),
+      codeReview: normLimit(limits.codeReview),
+    },
+  };
+}
+
+function getWorkflowsMap(cfg) {
+  const raw = cfg?.workflows;
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+}
+
+function ensureConfigWorkflows(cfg) {
+  if (!cfg || typeof cfg !== 'object') return;
+  if (cfg.workflows === undefined) {
+    cfg.workflows = structuredClone(DEFAULT_WORKFLOWS);
+  }
+}
+
+function getSingleWorkflowErrors(wfId, wf, { checkId = true } = {}) {
+  const errs = [];
+  if (checkId) {
+    const idErr = validateWorkflowIdUi(wfId);
+    if (idErr) errs.push(idErr);
+  }
+  if (!wf || typeof wf !== 'object' || Array.isArray(wf)) {
+    errs.push(`工作流 "${wfId}" 配置必须是对象`);
+    return errs;
+  }
+  if (typeof wf.label !== 'string' || !wf.label.trim()) {
+    errs.push(`工作流 "${wfId}" 缺少名称`);
+  }
+  const cat = typeof wf.category === 'string' ? wf.category.trim().toLowerCase() : '';
+  if (!VALID_WORKFLOW_CATEGORY_SET.has(cat)) {
+    errs.push(`工作流 "${wfId}" 的所属大类无效（应为 plan / dev / fix）`);
+  }
+  if (wf.tier !== undefined && !VALID_WORKFLOW_TIER_SET.has(String(wf.tier).trim().toLowerCase())) {
+    errs.push(`工作流 "${wfId}" 的档位标识无效（应为 s / m / l / custom）`);
+  }
+  if (!wf.stages || typeof wf.stages !== 'object' || Array.isArray(wf.stages)) {
+    errs.push(`工作流 "${wfId}" 缺少 stages 阶段配置`);
+    return errs;
+  }
+  const btMode = normalizeBugTriageUi(wf.stages.bugTriage);
+  if (!VALID_BUG_TRIAGE_SET.has(btMode)) {
+    errs.push(`工作流 "${wfId}" 的定位模式无效（应为 off / on_demand / always）`);
+  }
+  const hasDesign = wf.stages.designPlan === true;
+  const hasImpl = wf.stages.implement === true;
+  if (!hasDesign && !hasImpl && btMode !== 'always') {
+    errs.push(`工作流 "${wfId}" 至少需开启「方案」、「开发」或「前置必跑定位」之一`);
+  }
+  if (wf.stages.planReview === true && !hasDesign) {
+    errs.push(`工作流 "${wfId}" 开启了「方案评审」，必须同时开启「方案」阶段`);
+  }
+  if ((wf.stages.testRegression === true || wf.stages.codeReview === true) && !hasImpl) {
+    errs.push(`工作流 "${wfId}" 开启了「测试回归」或「Code Review」，必须同时开启「开发」阶段`);
+  }
+  if (wf.limits !== undefined) {
+    if (!wf.limits || typeof wf.limits !== 'object' || Array.isArray(wf.limits)) {
+      errs.push(`工作流 "${wfId}" 的 limits 必须是对象`);
+    } else {
+      const limitLabels = {
+        planReview: '方案评审上限',
+        testRegression: '测试回归上限',
+        codeReview: 'Code Review 上限',
+      };
+      for (const [lk, rawLim] of Object.entries(wf.limits)) {
+        if (!limitLabels[lk]) {
+          errs.push(`工作流 "${wfId}" 包含未知轮次字段 limits.${lk}`);
+          continue;
+        }
+        if (rawLim === null || rawLim === undefined || rawLim === '') continue;
+        const validInt = typeof rawLim === 'number' && Number.isInteger(rawLim) && rawLim >= 1 && rawLim <= 99;
+        if (!validInt) {
+          errs.push(`工作流 "${wfId}" 的${limitLabels[lk]}必须是 1-99 的正整数或留空（∞）`);
+        }
+      }
+    }
+  }
+  return errs;
+}
+
+function getWorkflowsConfigErrors(workflows) {
+  if (workflows === undefined) return [];
+  if (!workflows || typeof workflows !== 'object' || Array.isArray(workflows)) {
+    return ['顶层 "workflows" 必须是 JSON Object'];
+  }
+  const entries = Object.entries(workflows);
+  if (entries.length === 0) {
+    return ['至少需要保留 1 条工作流预设'];
+  }
+  const errs = [];
+  let enabledCount = 0;
+  for (const [wfId, wf] of entries) {
+    errs.push(...getSingleWorkflowErrors(wfId, wf, { checkId: true }));
+    if (wf && typeof wf === 'object' && wf.enabled !== false) {
+      enabledCount++;
+    }
+  }
+  if (enabledCount === 0) {
+    errs.push('至少需要启用 1 条工作流');
+  }
+  return errs;
+}
+
+function getWorkflowDraftIssues(draftId, draft, originalId) {
+  const issues = [];
+  const trimmed = String(draftId ?? '').trim();
+  const idErr = validateWorkflowIdUi(trimmed);
+  if (idErr) {
+    issues.push(idErr);
+  } else if (trimmed !== originalId && state.config.workflows?.[trimmed]) {
+    issues.push(`工作流 ID "${trimmed}" 已存在`);
+  }
+  issues.push(...getSingleWorkflowErrors(trimmed || '__draft__', draft, { checkId: false }));
+
+  if (draft.enabled === false && originalId) {
+    const otherEnabled = Object.entries(state.config.workflows || {}).filter(
+      ([id, w]) => id !== originalId && w?.enabled !== false
+    ).length;
+    if (otherEnabled === 0) {
+      issues.push('至少需要保留 1 条已启用的工作流');
+    }
+  }
+  return issues;
 }
 
 function buildCleanProfilesJson() {
@@ -441,6 +849,15 @@ function buildCleanProfilesJson() {
     } else if (WRITE_STAGE_TASKS.has(tid) && tcfg.sandbox === 'read-only') {
       tcfg.sandbox = 'workspace-write';
     }
+  }
+  if (out.workflows && typeof out.workflows === 'object' && !Array.isArray(out.workflows)) {
+    const cleanWfs = {};
+    for (const [wfId, wf] of Object.entries(out.workflows)) {
+      cleanWfs[wfId] = normalizeWorkflowUiEntry(wf);
+    }
+    out.workflows = cleanWfs;
+  } else {
+    out.workflows = structuredClone(DEFAULT_WORKFLOWS);
   }
   return out;
 }
@@ -552,6 +969,10 @@ function renderEnvStrip() {
 function renderHeader() {
   const agentCount = Object.keys(state.config.agents || {}).length;
   const taskCount = Object.keys(state.config.tasks || {}).length;
+  const wfEntries = Object.values(getWorkflowsMap(state.config));
+  const wfTotal = wfEntries.length;
+  const wfEnabled = wfEntries.filter((w) => w?.enabled !== false).length;
+  const wfBadge = wfEnabled === wfTotal ? String(wfTotal) : `${wfEnabled}/${wfTotal}`;
   const errs = getAllConfigErrors();
   const canSave = !state.loading && !state.saving && errs.length === 0;
 
@@ -573,6 +994,9 @@ function renderHeader() {
         </button>
         <button class="tab-btn ${state.tab === 'agents' ? 'active' : ''}" data-action="switch-tab" data-tab="agents">
           模型池 <span class="tab-count">${agentCount}</span>
+        </button>
+        <button class="tab-btn ${state.tab === 'workflows' ? 'active' : ''}" data-action="switch-tab" data-tab="workflows">
+          工作流 <span class="tab-count">${wfBadge}</span>
         </button>
         <button class="tab-btn ${state.tab === 'json' ? 'active' : ''}" data-action="switch-tab" data-tab="json">
           JSON 预览
@@ -1262,6 +1686,418 @@ function renderAgentDrawer() {
   `;
 }
 
+function renderLimitSelect(wfId, limitKey, currentVal, ariaLabel) {
+  const isInf = currentVal === null || currentVal === undefined || currentVal === '';
+  const numVal = !isInf && Number.isInteger(Number(currentVal)) ? Number(currentVal) : null;
+  const opts = [...PRESET_LIMIT_OPTIONS];
+  if (numVal !== null && !opts.includes(numVal)) {
+    opts.push(numVal);
+    opts.sort((a, b) => a - b);
+  }
+  return `
+    <select
+      class="wf-limit-select"
+      data-action="wf-set-limit"
+      data-wf="${escapeHtml(wfId)}"
+      data-limit="${escapeHtml(limitKey)}"
+      aria-label="${escapeHtml(ariaLabel)}"
+      title="最大轮次：∞ 为直到无缺陷；×N 达上限后只要编译通过 (exit 0) 即放行收尾"
+    >
+      <option value="inf" ${isInf ? 'selected' : ''}>∞</option>
+      ${opts.map((n) => `<option value="${n}" ${numVal === n ? 'selected' : ''}>×${n}</option>`).join('')}
+    </select>
+  `;
+}
+
+function renderWorkflowRow(wfId, rawWf, enabledCountTotal) {
+  const wf = normalizeWorkflowUiEntry(rawWf);
+  const s = wf.stages;
+  const lim = wf.limits;
+  const tierMeta = WORKFLOW_TIER_META[wf.tier] || WORKFLOW_TIER_META.custom;
+  const isLastEnabled = wf.enabled && enabledCountTotal <= 1;
+
+  const stageToggle = (stageKey, label, active, { disabled = false, disabledTip = '', limitKey = '' } = {}) => {
+    const tip = disabled ? disabledTip : active ? `点击关闭「${label}」阶段` : `点击开启「${label}」阶段`;
+    return `
+      <span class="wf-stage-chip ${active ? 'on' : 'off'} ${disabled ? 'locked' : ''}">
+        <button
+          type="button"
+          class="wf-stage-btn"
+          data-action="wf-toggle-stage"
+          data-wf="${escapeHtml(wfId)}"
+          data-stage="${escapeHtml(stageKey)}"
+          ${disabled ? 'disabled' : ''}
+          title="${escapeHtml(tip)}"
+        >
+          <span class="wf-stage-dot"></span>
+          <span>${escapeHtml(label)}</span>
+        </button>
+        ${active && limitKey ? renderLimitSelect(wfId, limitKey, lim[limitKey], `${label}最大轮次`) : ''}
+      </span>
+    `;
+  };
+
+  const btMode = s.bugTriage;
+  const btCls = btMode === 'always' ? 'on' : btMode === 'on_demand' ? 'cond' : 'off';
+
+  return `
+    <div class="wf-row ${wf.enabled ? '' : 'is-disabled'}">
+      <div class="wf-row-head">
+        <div class="wf-meta">
+          <label class="wf-enable-toggle" title="${isLastEnabled ? '至少需保留 1 条已启用的工作流' : wf.enabled ? '已启用（点击停用）' : '已停用（点击启用）'}">
+            <input
+              type="checkbox"
+              ${wf.enabled ? 'checked' : ''}
+              ${isLastEnabled ? 'disabled' : ''}
+              data-action="wf-toggle-enable"
+              data-wf="${escapeHtml(wfId)}"
+            />
+          </label>
+          <span class="tier-badge ${tierMeta.cls}">${escapeHtml(tierMeta.short)}</span>
+          <span class="wf-name">${escapeHtml(rawWf?.label || wfId)}</span>
+          <button
+            type="button"
+            class="wf-tag-chip"
+            data-action="copy-text"
+            data-text="#${escapeHtml(wfId)}"
+            title="点击复制严格锁定标签 #${escapeHtml(wfId)}"
+          >#${escapeHtml(wfId)}</button>
+          <button
+            type="button"
+            class="wf-tag-chip adaptive"
+            data-action="copy-text"
+            data-text="#${escapeHtml(wfId)}-a"
+            title="点击复制动态升降档标签 #${escapeHtml(wfId)}-a"
+          >#${escapeHtml(wfId)}-a</button>
+        </div>
+        <div class="wf-row-actions">
+          <button type="button" class="icon-btn" data-action="edit-workflow" data-wf="${escapeHtml(wfId)}">编辑</button>
+        </div>
+      </div>
+
+      ${wf.when ? `<div class="wf-when">自动匹配：${escapeHtml(wf.when)}</div>` : ''}
+
+      <div class="wf-pipeline">
+        <span class="wf-stage-chip ${btCls}">
+          <span class="wf-triage-label">定位</span>
+          <select
+            class="wf-triage-select"
+            data-action="wf-bug-triage"
+            data-wf="${escapeHtml(wfId)}"
+            aria-label="BUG 定位模式"
+          >
+            <option value="off" ${btMode === 'off' ? 'selected' : ''}>关</option>
+            <option value="on_demand" ${btMode === 'on_demand' ? 'selected' : ''}>按需</option>
+            <option value="always" ${btMode === 'always' ? 'selected' : ''}>必跑</option>
+          </select>
+        </span>
+        <span class="wf-arrow" aria-hidden="true">→</span>
+        ${stageToggle('designPlan', '方案', s.designPlan)}
+        <span class="wf-arrow" aria-hidden="true">→</span>
+        ${stageToggle('planReview', '方案评审', s.planReview, {
+          disabled: !s.designPlan,
+          disabledTip: '需先开启「方案」阶段',
+          limitKey: 'planReview',
+        })}
+        <span class="wf-arrow" aria-hidden="true">→</span>
+        ${stageToggle('testDesign', '测试清单', s.testDesign)}
+        <span class="wf-arrow" aria-hidden="true">→</span>
+        ${stageToggle('implement', '开发', s.implement)}
+        <span class="wf-arrow" aria-hidden="true">→</span>
+        ${stageToggle('testRegression', '测试回归', s.testRegression, {
+          disabled: !s.implement,
+          disabledTip: '需先开启「开发」阶段',
+          limitKey: 'testRegression',
+        })}
+        <span class="wf-arrow" aria-hidden="true">→</span>
+        ${stageToggle('codeReview', 'Code Review', s.codeReview, {
+          disabled: !s.implement,
+          disabledTip: '需先开启「开发」阶段',
+          limitKey: 'codeReview',
+        })}
+        <span class="wf-divider" aria-hidden="true"></span>
+        ${stageToggle('monitor', '监控', s.monitor)}
+      </div>
+    </div>
+  `;
+}
+
+function renderWorkflowsTab() {
+  const workflows = getWorkflowsMap(state.config);
+  const allEntries = Object.entries(workflows);
+  const enabledCountTotal = allEntries.filter(([, w]) => w?.enabled !== false).length;
+  const tierRank = { s: 0, m: 1, l: 2, custom: 3 };
+
+  const guideBar = `
+    <section class="wf-guide-bar">
+      <div class="wf-guide-left">
+        <span class="field-label">调用标签 ${helpDot('wf_tags')}</span>
+        <span class="wf-guide-item"><code>无标签</code> 全自动</span>
+        <span class="wf-guide-item"><code>#plan</code> <code>#dev</code> <code>#fix</code> 锁大类+自动升降档</span>
+        <span class="wf-guide-item"><code>#fix-s-a</code> 指定起跑+动态升降档</span>
+        <span class="wf-guide-item"><code>#fix-s</code> 严格锁定</span>
+        <span class="wf-guide-sep">|</span>
+        <span class="field-label">轮次与定位 ${helpDot('wf_limits')} ${helpDot('wf_triage')}</span>
+      </div>
+      <div class="wf-guide-actions">
+        <button type="button" class="btn btn-secondary" data-action="reset-workflows" title="恢复 9 条内置默认工作流预设">恢复默认预设</button>
+        <button type="button" class="btn btn-primary" data-action="new-workflow" data-category="dev">+ 新增工作流</button>
+      </div>
+    </section>
+  `;
+
+  const knownCats = new Set(WORKFLOW_CATEGORIES.map((c) => c.id));
+  const sections = WORKFLOW_CATEGORIES.map((cat) => {
+    const catEntries = allEntries
+      .filter(([, w]) => String(w?.category || '').toLowerCase() === cat.id)
+      .sort(([, a], [, b]) => {
+        const ta = tierRank[String(a?.tier || 'custom').toLowerCase()] ?? 9;
+        const tb = tierRank[String(b?.tier || 'custom').toLowerCase()] ?? 9;
+        return ta - tb;
+      });
+    const catEnabled = catEntries.filter(([, w]) => w?.enabled !== false).length;
+    const rowsHtml =
+      catEntries.length > 0
+        ? catEntries.map(([id, w]) => renderWorkflowRow(id, w, enabledCountTotal)).join('')
+        : `<div class="wf-empty">该大类下暂无工作流，点击右上角「+ 新增档位」创建。</div>`;
+
+    return `
+      <section class="phase-section">
+        <div class="phase-header">
+          <span class="phase-bar" style="background:${cat.accent}"></span>
+          <h3>${escapeHtml(cat.label)}</h3>
+          <button
+            type="button"
+            class="wf-cat-tag"
+            data-action="copy-text"
+            data-text="${escapeHtml(cat.tag)}"
+            title="点击复制大类自动选档标签 ${escapeHtml(cat.tag)}"
+          >${escapeHtml(cat.tag)}</button>
+          ${helpDot('', { title: `${cat.label} (${cat.tag} / ${cat.tag}-a)`, body: escapeHtml(cat.desc) })}
+          <span class="phase-count">已启用 ${catEnabled} / ${catEntries.length}</span>
+          <button type="button" class="btn-ghost-sm" data-action="new-workflow" data-category="${escapeHtml(cat.id)}">+ 新增档位</button>
+        </div>
+        <div class="wf-list">${rowsHtml}</div>
+      </section>
+    `;
+  });
+
+  const uncategorized = allEntries.filter(([, w]) => !knownCats.has(String(w?.category || '').toLowerCase()));
+  if (uncategorized.length > 0) {
+    sections.push(`
+      <section class="phase-section">
+        <div class="phase-header">
+          <span class="phase-bar" style="background:var(--phase-ops)"></span>
+          <h3>未分类工作流（待修正大类）</h3>
+          <span class="phase-count">${uncategorized.length} 条</span>
+        </div>
+        <div class="wf-list">
+          ${uncategorized.map(([id, w]) => renderWorkflowRow(id, w, enabledCountTotal)).join('')}
+        </div>
+      </section>
+    `);
+  }
+
+  return `
+    ${guideBar}
+    <div class="phases-wrap">${sections.join('')}</div>
+  `;
+}
+
+function renderWorkflowDrawer() {
+  const ed = state.editingWorkflow;
+  if (!ed) return '';
+  const { originalId, draftId, draft } = ed;
+  const isNew = !originalId;
+  const issues = getWorkflowDraftIssues(draftId, draft, originalId);
+
+  const allEntries = Object.entries(getWorkflowsMap(state.config));
+  const remainingEnabledIfDeleted = allEntries.filter(
+    ([id, w]) => id !== originalId && w?.enabled !== false
+  ).length;
+  const canDelete = !isNew && allEntries.length > 1 && remainingEnabledIfDeleted >= 1;
+  const trimmedId = String(draftId || '').trim();
+  const previewTag = trimmedId ? `#${trimmedId}` : '#<id>';
+
+  const fmtLimVal = (v) => (v === null || v === undefined ? '' : String(v));
+  const st = draft.stages || {};
+  const btMode = normalizeBugTriageUi(st.bugTriage);
+  const stageCheck = (key, label, disabled = false) => `
+    <label class="toggle-row ${disabled ? 'is-locked' : ''}">
+      <input
+        type="checkbox"
+        ${st[key] === true ? 'checked' : ''}
+        ${disabled ? 'disabled' : ''}
+        data-wf-stage="${escapeHtml(key)}"
+      />
+      <span class="toggle-label">${escapeHtml(label)}</span>
+    </label>
+  `;
+
+  return `
+    <div class="drawer-backdrop" data-action="close-drawer">
+      <aside class="drawer" role="dialog" aria-label="编辑工作流" data-stop-prop="1">
+        <div class="drawer-head">
+          <h3>${isNew ? '新增工作流预设' : `编辑工作流 · #${escapeHtml(originalId)}`}</h3>
+          <button class="icon-btn" data-action="close-drawer" aria-label="关闭">✕</button>
+        </div>
+
+        <div class="drawer-body">
+          <div class="form-grid">
+            <label class="form-field">
+              <span>工作流 ID *</span>
+              <input
+                type="text"
+                value="${escapeHtml(draftId)}"
+                placeholder="例如 fix-hotfix / dev-proto"
+                data-wf-field="__id"
+              />
+            </label>
+
+            <label class="form-field">
+              <span>调用短标签预览</span>
+              <input
+                type="text"
+                value="${escapeHtml(`${previewTag}（锁定）/ ${previewTag}-a（动态）`)}"
+                data-wf-preview="tag"
+                disabled
+              />
+            </label>
+
+            <label class="form-field">
+              <span>所属大类 *</span>
+              <select data-wf-field="category">
+                ${WORKFLOW_CATEGORIES.map(
+                  (c) => `<option value="${c.id}" ${draft.category === c.id ? 'selected' : ''}>${escapeHtml(c.label)} (${c.tag})</option>`
+                ).join('')}
+              </select>
+            </label>
+
+            <label class="form-field">
+              <span>档位标识</span>
+              <select data-wf-field="tier">
+                ${Object.entries(WORKFLOW_TIER_META)
+                  .map(
+                    ([k, m]) => `<option value="${k}" ${draft.tier === k ? 'selected' : ''}>${escapeHtml(m.label)}</option>`
+                  )
+                  .join('')}
+              </select>
+            </label>
+
+            <label class="form-field full">
+              <span>显示名称 (label) *</span>
+              <input
+                type="text"
+                value="${escapeHtml(draft.label ?? '')}"
+                placeholder="例如 小型（紧急热修）"
+                data-wf-field="label"
+              />
+            </label>
+
+            <label class="form-field full">
+              <span>自动匹配场景说明 (when)</span>
+              <input
+                type="text"
+                value="${escapeHtml(draft.when ?? '')}"
+                placeholder="描述不带标签或动态升降档时何时命中该档位"
+                data-wf-field="when"
+              />
+            </label>
+
+            <label class="form-field full">
+              <span class="label-with-help">BUG 根因定位模式 (bug_triage) ${helpDot('wf_triage')}</span>
+              <select data-wf-field="bugTriage">
+                <option value="off" ${btMode === 'off' ? 'selected' : ''}>关（不启动独立定位）</option>
+                <option value="on_demand" ${btMode === 'on_demand' ? 'selected' : ''}>失败按需（测试回归失败复杂时才拉起）</option>
+                <option value="always" ${btMode === 'always' ? 'selected' : ''}>前置必跑（开局先只读排查根因）</option>
+              </select>
+            </label>
+
+            <div class="form-field full">
+              <span>启用阶段</span>
+              <div class="wf-drawer-stages">
+                ${stageCheck('designPlan', '方案 (design_plan)')}
+                ${stageCheck('planReview', '方案评审 (plan_review)', !st.designPlan)}
+                ${stageCheck('testDesign', '测试清单 (test_design)')}
+                ${stageCheck('implement', '开发 (implement)')}
+                ${stageCheck('testRegression', '测试回归 (test_regression)', !st.implement)}
+                ${stageCheck('codeReview', 'Code Review', !st.implement)}
+                ${stageCheck('monitor', '定时监控 (monitor)')}
+              </div>
+            </div>
+
+            <label class="form-field">
+              <span class="label-with-help">方案评审轮次上限 ${helpDot('wf_limits')}</span>
+              <input
+                type="text"
+                inputmode="numeric"
+                value="${escapeHtml(fmtLimVal(draft.limits?.planReview))}"
+                placeholder="留空 = ∞ 无上限"
+                data-wf-limit="planReview"
+              />
+            </label>
+
+            <label class="form-field">
+              <span class="label-with-help">测试回归轮次上限 ${helpDot('wf_limits')}</span>
+              <input
+                type="text"
+                inputmode="numeric"
+                value="${escapeHtml(fmtLimVal(draft.limits?.testRegression))}"
+                placeholder="留空 = ∞ 无上限"
+                data-wf-limit="testRegression"
+              />
+            </label>
+
+            <label class="form-field full">
+              <span class="label-with-help">Code Review 轮次上限 ${helpDot('wf_limits')}</span>
+              <input
+                type="text"
+                inputmode="numeric"
+                value="${escapeHtml(fmtLimVal(draft.limits?.codeReview))}"
+                placeholder="留空 = ∞ 无上限"
+                data-wf-limit="codeReview"
+              />
+            </label>
+
+            <div class="toggle-list full">
+              <label class="toggle-row">
+                <input type="checkbox" ${draft.enabled !== false ? 'checked' : ''} data-wf-bool="enabled" />
+                <span class="toggle-label">启用该工作流（停用后不参与 <code>tasks</code> 路由表与自动选档）</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="issues-slot">
+            ${
+              issues.length > 0
+                ? `<div class="issue-box wf-issue-box">${issues.map((msg) => `<div>• ${escapeHtml(msg)}</div>`).join('')}</div>`
+                : ''
+            }
+          </div>
+        </div>
+
+        <div class="drawer-foot">
+          ${
+            !isNew
+              ? `<button
+                  class="btn btn-danger-ghost"
+                  data-action="delete-workflow"
+                  ${canDelete ? '' : 'disabled title="至少需保留 1 条已启用的工作流"'}
+                >删除工作流</button>`
+              : '<span></span>'
+          }
+          <div class="drawer-foot-right">
+            <button class="btn btn-secondary" data-action="close-drawer">取消</button>
+            <button class="btn btn-primary" data-action="commit-workflow" ${issues.length > 0 ? 'disabled' : ''}>
+              ${isNew ? '创建工作流' : '应用更改'}
+            </button>
+          </div>
+        </div>
+      </aside>
+    </div>
+  `;
+}
+
 function renderJsonTab() {
   const clean = buildCleanProfilesJson();
   const displayObj = state.maskSecretsInJson ? maskConfigForPreview(clean) : clean;
@@ -1291,8 +2127,10 @@ function renderJsonTab() {
 }
 
 function renderHelpTab() {
-  const cmdFull = '/swarm 使用 hybrid-swarm 实现：<你的需求或 Issue>';
-  const cmdQuick = '/swarm 使用 hybrid-swarm（跳过设计期）修复：<你的 Bug 描述>';
+  const cmdAuto = '/swarm 使用 hybrid-swarm：<你的需求或 Bug 描述>';
+  const cmdCatAuto = '/swarm #fix <Bug 现象描述（锁大类，自动选档并动态升降档）>';
+  const cmdTierAuto = '/swarm #fix-s-a <Bug 描述（以小型起跑，体量不符时自动升降档）>';
+  const cmdStrict = '/swarm #dev-m <功能需求（全程严格锁定 dev-m 档位与轮次）>';
   const cmdDoctor = 'node "$env:USERPROFILE\\.gemini\\config\\plugins\\hybrid-swarm\\skills\\hybrid-swarm\\scripts\\swarm-worker.mjs" doctor';
   const cmdTasks = 'node "$env:USERPROFILE\\.gemini\\config\\plugins\\hybrid-swarm\\skills\\hybrid-swarm\\scripts\\swarm-worker.mjs" tasks';
   const cmdActive = 'node "$env:USERPROFILE\\.gemini\\config\\plugins\\hybrid-swarm\\skills\\hybrid-swarm\\scripts\\swarm-worker.mjs" active --tail 5';
@@ -1314,17 +2152,33 @@ function renderHelpTab() {
       <section class="help-card full">
         <h3>1. 快速调用与常用命令</h3>
         <div class="cmd-grid">
-          ${copyCard('完整流水线（设计评审 → 测试清单 → 开发 → 回归 → 评审 → 合并）', cmdFull, '推荐用于新功能、多文件改动或复杂重构。')}
-          ${copyCard('轻量修复（跳过设计评审期）', cmdQuick, '适合边界清晰的小 Bug 修复，直接进入开发与验证。')}
-          ${copyCard('环境与配置自检 (doctor)', cmdDoctor, '检查外部 CLI、模型缓存、密钥及所有路由规则。')}
-          ${copyCard('查看实时分工路由表 (tasks)', cmdTasks, '打印当前生效的 Markdown 分工表。')}
+          ${copyCard('全自动工作流（自动判别大类 + 动态升降档）', cmdAuto, '无需记忆标签，Coordinator 按需求体量自动匹配工作流并按实况升降档。')}
+          ${copyCard('锁定大类 + 自动选档升降档 (#plan / #dev / #fix)', cmdCatAuto, '明确任务性质（如修 Bug），具体走 S/M/L 交由 Coordinator 动态判断。')}
+          ${copyCard('指定起跑档位 + 允许动态升降档 (#<id>-a)', cmdTierAuto, '先按指定档位起跑；若定位或开发中发现体量超预期/极小，自动升降档。')}
+          ${copyCard('严格锁定工作流档位 (#<id>)', cmdStrict, '全程严格按该工作流勾选的阶段与轮次上限执行，绝不擅自增减阶段。')}
+          ${copyCard('环境与配置自检 (doctor)', cmdDoctor, '检查外部 CLI、模型缓存、密钥、角色路由及工作流配置合法性。')}
+          ${copyCard('查看实时分工与工作流表 (tasks)', cmdTasks, '打印当前生效的角色分工表与已启用工作流预设表。')}
           ${copyCard('查看运行中 Worker 进度 (active)', cmdActive, '0-Token 查看运行耗时、当前步骤与最近 5 行日志。')}
           ${copyCard('清理单次 Swarm 临时会话 (cleanup)', cmdCleanup, '仅删除指定 swarm_id 产生的 Codex/Claude/agy 会话与日志。')}
         </div>
       </section>
 
+      <section class="help-card full">
+        <h3>2. 工作流四级短标签与轮次上限（×N vs ∞）</h3>
+        <table class="help-table">
+          <thead><tr><th>调用方式</th><th>档位决策模式</th><th>执行期动态升降档</th></tr></thead>
+          <tbody>
+            <tr><td>不带标签</td><td>Coordinator 自动识别大类（<code>plan</code>/<code>dev</code>/<code>fix</code>）与初始档位</td><td><strong>开启</strong>（在 Step 0 初扫、定位/方案出炉后、开发反馈范围变化时评估）</td></tr>
+            <tr><td><code>#plan</code> / <code>#dev</code> / <code>#fix</code>（或 <code>#fix-a</code>）</td><td>锁定对应大类，Coordinator 自动选择初始 S/M/L 档位</td><td><strong>开启</strong>（仅在该大类已启用档位内动态升降）</td></tr>
+            <tr><td><code>#&lt;id&gt;-a</code>（如 <code>#fix-s-a</code>、<code>#dev-l-a</code>）</td><td>以用户指定的 <code>&lt;id&gt;</code> 作为初始起跑档位</td><td><strong>开启</strong>（发现小 Bug 变跨模块大改或疑难 Bug 实为几行小修时自动换挡，已完成阶段不重跑）</td></tr>
+            <tr><td><code>#&lt;id&gt;</code>（如 <code>#fix-s</code>、<code>#dev-l</code>）</td><td>严格绑定 <code>&lt;id&gt;</code></td><td><strong>关闭</strong>（全程严格遵守该工作流开关与轮次上限）</td></tr>
+          </tbody>
+        </table>
+        <p><strong>轮次上限与编译绿灯放行底线：</strong><code>∞</code> 代表循环评审/测试修复直到零缺陷；设置具体次数 <code>×N</code> 时，跑满 N 轮后<strong>不搞主观熔断拦截</strong>——只要生产代码<strong>编译/最小静态检查通过（<code>exit 0</code>）</strong>即正常合并收尾，并在总结中透明列出残余未通过的边缘测试项；仅当代码连编译都无法通过（<code>exit != 0</code>）时才停止合并并汇报。</p>
+      </section>
+
       <section class="help-card">
-        <h3>2. Coordinator 模型 vs 角色模型</h3>
+        <h3>3. Coordinator 模型 vs 角色模型</h3>
         <p><code>profiles.json</code> 中<strong>没有单独的 coordinator 字段</strong>：你在 Antigravity 桌面版发起 <code>/swarm</code> 时，聊天输入框上方下拉框选中的模型就是 <strong>Coordinator</strong>（外部 CLI 的轻量代理壳 Worker 也会继承它）。</p>
         <ul class="help-list">
           <li><strong>省配额技巧</strong>：发起 <code>/swarm</code> 时桌面端选 <code>Hydrogen</code> 或 <code>Helium</code> 负责调度，重活交给下方角色编排的高阶模型。</li>
@@ -1333,7 +2187,7 @@ function renderHelpTab() {
       </section>
 
       <section class="help-card">
-        <h3>3. 编排硬约束（为什么这些选项会置灰？）</h3>
+        <h3>4. 编排硬约束（为什么这些选项会置灰？）</h3>
         <ul class="help-list">
           <li><strong><code>monitor</code> 仅限 Antigravity 原生</strong>：定时监控必须调用桌面内置的 <code>schedule</code> 定时器与 <code>swarm(action="status")</code> 消息板工具，外部 CLI 无此能力。</li>
           <li><strong><code>context_compact</code> 仅限外部 CLI</strong>：上下文压缩在 <code>swarm-worker.mjs</code> Node 子进程内同步执行（冷缓存续接前 / 中途容灾接力时），Node 脚本无法拉起桌面原生会话。若想用 Gemini Helium 做压缩，请配置为 <code>Antigravity CLI (agy)</code> 后端。</li>
@@ -1344,7 +2198,7 @@ function renderHelpTab() {
       </section>
 
       <section class="help-card">
-        <h3>4. 沙箱（Sandbox）说明</h3>
+        <h3>5. 沙箱（Sandbox）说明</h3>
         <table class="help-table">
           <thead><tr><th>模式</th><th>适用后端</th><th>行为说明</th></tr></thead>
           <tbody>
@@ -1357,7 +2211,7 @@ function renderHelpTab() {
       </section>
 
       <section class="help-card">
-        <h3>5. 续接策略（Continuity）与压缩阈值</h3>
+        <h3>6. 续接策略（Continuity）与压缩阈值</h3>
         <p>全局续接策略只在<strong>同一链路多次 <code>resume</code></strong> 时生效（例如 <code>fix_test_failure</code> / <code>fix_review_defect</code>）；<code>design_plan</code>、<code>test_design</code> 以及 <code>implement</code> 的每个 <code>Batch 1..N</code> 默认都是全新 <code>run</code>。</p>
         <table class="help-table">
           <thead><tr><th>策略</th><th>生效规则</th></tr></thead>
@@ -1383,6 +2237,8 @@ function render() {
     body = renderTasksTab();
   } else if (state.tab === 'agents') {
     body = renderAgentsTab();
+  } else if (state.tab === 'workflows') {
+    body = renderWorkflowsTab();
   } else if (state.tab === 'json') {
     body = renderJsonTab();
   } else {
@@ -1398,6 +2254,7 @@ function render() {
         ${body}
       </main>
       ${renderAgentDrawer()}
+      ${renderWorkflowDrawer()}
       <div id="help-popover-slot"></div>
       <div id="toast-slot"></div>
     </div>
@@ -1533,6 +2390,7 @@ function openNewAgent(initialBackend = 'codex', extendsId = '') {
               idleTimeoutSec: 600,
             };
 
+  state.editingWorkflow = null;
   state.editingAgent = {
     originalId: null,
     draftId: extendsId ? `${extendsId}_sub` : '',
@@ -1604,6 +2462,72 @@ function commitAgentDraft() {
   showToast(`已更新模型池槽位 "${newId}"（记得点击右上角保存落盘）`, 'success');
 }
 
+function openNewWorkflow(category = 'dev') {
+  const cat = VALID_WORKFLOW_CATEGORY_SET.has(category) ? category : 'dev';
+  const isPlan = cat === 'plan';
+  const isFix = cat === 'fix';
+  const draft = {
+    label: '',
+    category: cat,
+    tier: 'custom',
+    enabled: true,
+    when: '',
+    stages: {
+      bugTriage: isFix ? 'on_demand' : 'off',
+      designPlan: isPlan,
+      planReview: false,
+      testDesign: false,
+      implement: !isPlan,
+      testRegression: !isPlan,
+      codeReview: !isPlan,
+      monitor: false,
+    },
+    limits: {
+      planReview: 1,
+      testRegression: isPlan ? null : 2,
+      codeReview: isPlan ? null : 1,
+    },
+  };
+  state.editingAgent = null;
+  state.editingWorkflow = {
+    originalId: null,
+    draftId: `${cat}-`,
+    draft,
+  };
+  render();
+}
+
+function commitWorkflowDraft() {
+  const ed = state.editingWorkflow;
+  if (!ed) return;
+  const issues = getWorkflowDraftIssues(ed.draftId, ed.draft, ed.originalId);
+  if (issues.length > 0) return;
+
+  ensureConfigWorkflows(state.config);
+  const newId = ed.draftId.trim();
+  const cleanEntry = normalizeWorkflowUiEntry(ed.draft);
+
+  if (ed.originalId && ed.originalId !== newId) {
+    const rebuilt = {};
+    for (const [k, v] of Object.entries(state.config.workflows)) {
+      if (k === ed.originalId) {
+        rebuilt[newId] = cleanEntry;
+      } else {
+        rebuilt[k] = v;
+      }
+    }
+    state.config.workflows = rebuilt;
+  } else {
+    state.config.workflows[newId] = cleanEntry;
+  }
+
+  state.editingWorkflow = null;
+  state.dirty = true;
+  state.serverErrors = [];
+  render();
+  showToast(`已更新工作流 "#${newId}"（记得点击右上角保存落盘）`, 'success');
+}
+
 let fetchInFlight = false;
 
 async function fetchLiveState() {
@@ -1629,7 +2553,9 @@ async function fetchLiveState() {
       state.isNewFromExample = Boolean(sc.isNewFromExample);
       state.parseError = sc.parseError || null;
       if (sc.config && typeof sc.config === 'object') {
-        state.config = structuredClone(sc.config);
+        const nextCfg = structuredClone(sc.config);
+        ensureConfigWorkflows(nextCfg);
+        state.config = nextCfg;
       }
       if (sc.env) {
         state.env = structuredClone(sc.env);
@@ -1676,7 +2602,8 @@ async function handleSaveConfig() {
       state.isNewFromExample = false;
       state.dirty = false;
       state.serverErrors = [];
-      showToast(`已保存 profiles.json（${sc.agentCount} 个 Agent / ${sc.taskCount} 个角色）`, 'success');
+      const wfCount = sc.workflowCount ?? Object.keys(clean.workflows || {}).length;
+      showToast(`已保存 profiles.json（${sc.agentCount} 个 Agent / ${sc.taskCount} 个角色 / ${wfCount} 条工作流）`, 'success');
     } else {
       state.serverErrors = sc?.errors || ['保存失败，请检查配置'];
       showToast(state.serverErrors[0], 'error');
@@ -1719,8 +2646,14 @@ function fallbackCopy(text, successMsg) {
 }
 
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && state.activePopover) {
-    closeHelpPopover();
+  if (e.key === 'Escape') {
+    if (state.activePopover) {
+      closeHelpPopover();
+    } else if (state.editingAgent || state.editingWorkflow) {
+      state.editingAgent = null;
+      state.editingWorkflow = null;
+      render();
+    }
   }
 });
 
@@ -1778,6 +2711,7 @@ document.addEventListener('click', (e) => {
   if (!target) {
     if (e.target.classList.contains('drawer-backdrop')) {
       state.editingAgent = null;
+      state.editingWorkflow = null;
       render();
     }
     return;
@@ -1839,6 +2773,7 @@ document.addEventListener('click', (e) => {
       const aid = target.dataset.agent;
       const draft = structuredClone(state.config.agents[aid]);
       const eff = resolveAgentEffective(aid);
+      state.editingWorkflow = null;
       state.editingAgent = {
         originalId: aid,
         draftId: aid,
@@ -1852,8 +2787,76 @@ document.addEventListener('click', (e) => {
     case 'close-drawer':
       if (e.target.closest('[data-stop-prop="1"]') && target.classList.contains('drawer-backdrop')) return;
       state.editingAgent = null;
+      state.editingWorkflow = null;
       render();
       break;
+    case 'new-workflow':
+      openNewWorkflow(target.dataset.category || 'dev');
+      break;
+    case 'edit-workflow': {
+      const wfId = target.dataset.wf;
+      ensureConfigWorkflows(state.config);
+      const rawWf = state.config.workflows[wfId];
+      if (!rawWf) break;
+      state.editingAgent = null;
+      state.editingWorkflow = {
+        originalId: wfId,
+        draftId: wfId,
+        draft: normalizeWorkflowUiEntry(rawWf),
+      };
+      render();
+      break;
+    }
+    case 'commit-workflow':
+      commitWorkflowDraft();
+      break;
+    case 'delete-workflow': {
+      const oid = state.editingWorkflow?.originalId;
+      if (oid && state.config.workflows?.[oid]) {
+        const remainingEnabled = Object.entries(state.config.workflows).filter(
+          ([id, w]) => id !== oid && w?.enabled !== false
+        ).length;
+        if (Object.keys(state.config.workflows).length > 1 && remainingEnabled >= 1) {
+          delete state.config.workflows[oid];
+          state.editingWorkflow = null;
+          state.dirty = true;
+          state.serverErrors = [];
+          render();
+          showToast(`已删除工作流 "#${oid}"`, 'info');
+        }
+      }
+      break;
+    }
+    case 'reset-workflows':
+      state.config.workflows = structuredClone(DEFAULT_WORKFLOWS);
+      state.editingWorkflow = null;
+      state.dirty = true;
+      state.serverErrors = [];
+      render();
+      showToast('已恢复 9 项默认工作流预设（点击右上角保存落盘）', 'info');
+      break;
+    case 'wf-toggle-stage': {
+      const wfId = target.dataset.wf;
+      const stageKey = target.dataset.stage;
+      ensureConfigWorkflows(state.config);
+      const wf = state.config.workflows[wfId];
+      if (!wf) break;
+      const norm = normalizeWorkflowUiEntry(wf);
+      const nextVal = !norm.stages[stageKey];
+      norm.stages[stageKey] = nextVal;
+      if (stageKey === 'designPlan' && !nextVal) {
+        norm.stages.planReview = false;
+      }
+      if (stageKey === 'implement' && !nextVal) {
+        norm.stages.testRegression = false;
+        norm.stages.codeReview = false;
+      }
+      state.config.workflows[wfId] = norm;
+      state.dirty = true;
+      state.serverErrors = [];
+      render();
+      break;
+    }
     case 'toggle-show-key':
       if (state.editingAgent) {
         state.editingAgent.showKey = !state.editingAgent.showKey;
@@ -1999,6 +3002,123 @@ document.addEventListener('change', (e) => {
     return;
   }
 
+  if (action === 'wf-toggle-enable') {
+    const wfId = el.dataset.wf;
+    ensureConfigWorkflows(state.config);
+    if (state.config.workflows[wfId]) {
+      if (!el.checked) {
+        const otherEnabled = Object.entries(state.config.workflows).filter(
+          ([id, w]) => id !== wfId && w?.enabled !== false
+        ).length;
+        if (otherEnabled === 0) {
+          el.checked = true;
+          showToast('至少需要保留 1 条已启用的工作流', 'error');
+          return;
+        }
+      }
+      state.config.workflows[wfId].enabled = el.checked;
+      state.dirty = true;
+      state.serverErrors = [];
+      render();
+    }
+    return;
+  }
+
+  if (action === 'wf-bug-triage') {
+    const wfId = el.dataset.wf;
+    ensureConfigWorkflows(state.config);
+    if (state.config.workflows[wfId]) {
+      const norm = normalizeWorkflowUiEntry(state.config.workflows[wfId]);
+      norm.stages.bugTriage = VALID_BUG_TRIAGE_SET.has(el.value) ? el.value : 'off';
+      state.config.workflows[wfId] = norm;
+      state.dirty = true;
+      state.serverErrors = [];
+      render();
+    }
+    return;
+  }
+
+  if (action === 'wf-set-limit') {
+    const wfId = el.dataset.wf;
+    const lk = el.dataset.limit;
+    ensureConfigWorkflows(state.config);
+    if (state.config.workflows[wfId]) {
+      const norm = normalizeWorkflowUiEntry(state.config.workflows[wfId]);
+      const parsed = parseWorkflowLimitInput(el.value);
+      norm.limits[lk] = Number.isNaN(parsed) ? null : parsed;
+      state.config.workflows[wfId] = norm;
+      state.dirty = true;
+      state.serverErrors = [];
+      render();
+    }
+    return;
+  }
+
+  if (el.dataset.wfField && state.editingWorkflow) {
+    const f = el.dataset.wfField;
+    if (f === 'category') {
+      const isNew = !state.editingWorkflow.originalId;
+      if (isNew) {
+        const prevCat = state.editingWorkflow.draft.category;
+        const newCat = el.value;
+        if (state.editingWorkflow.draftId === `${prevCat}-`) {
+          state.editingWorkflow.draftId = `${newCat}-`;
+        }
+        const isPlan = newCat === 'plan';
+        const isFix = newCat === 'fix';
+        state.editingWorkflow.draft.category = newCat;
+        state.editingWorkflow.draft.stages = {
+          bugTriage: isFix ? 'on_demand' : 'off',
+          designPlan: isPlan,
+          planReview: false,
+          testDesign: false,
+          implement: !isPlan,
+          testRegression: !isPlan,
+          codeReview: !isPlan,
+          monitor: false,
+        };
+        state.editingWorkflow.draft.limits = {
+          planReview: 1,
+          testRegression: isPlan ? null : 2,
+          codeReview: isPlan ? null : 1,
+        };
+      } else {
+        state.editingWorkflow.draft[f] = el.value;
+      }
+      render();
+    } else if (f === 'tier') {
+      state.editingWorkflow.draft[f] = el.value;
+      render();
+    } else if (f === 'bugTriage') {
+      state.editingWorkflow.draft.stages = state.editingWorkflow.draft.stages || {};
+      state.editingWorkflow.draft.stages.bugTriage = VALID_BUG_TRIAGE_SET.has(el.value) ? el.value : 'off';
+      render();
+    }
+    return;
+  }
+
+  if (el.dataset.wfStage && state.editingWorkflow) {
+    const sk = el.dataset.wfStage;
+    const checked = el.checked;
+    const st = (state.editingWorkflow.draft.stages = state.editingWorkflow.draft.stages || {});
+    st[sk] = checked;
+    if (sk === 'designPlan' && !checked) {
+      st.planReview = false;
+    }
+    if (sk === 'implement' && !checked) {
+      st.testRegression = false;
+      st.codeReview = false;
+    }
+    render();
+    return;
+  }
+
+  if (el.dataset.wfBool && state.editingWorkflow) {
+    state.editingWorkflow.draft[el.dataset.wfBool] = el.checked;
+    render();
+    return;
+  }
+
   if (el.dataset.draftField && state.editingAgent) {
     const f = el.dataset.draftField;
     if (f === '__claudeAuthMode') {
@@ -2117,6 +3237,47 @@ document.addEventListener('input', (e) => {
     return;
   }
 
+  if ((el.dataset.wfField || el.dataset.wfLimit) && state.editingWorkflow) {
+    const wfField = el.dataset.wfField;
+    const wfLimit = el.dataset.wfLimit;
+    if (wfField === '__id') {
+      state.editingWorkflow.draftId = el.value;
+      const previewInput = document.querySelector('[data-wf-preview="tag"]');
+      if (previewInput) {
+        const t = String(el.value || '').trim();
+        const tag = t ? `#${t}` : '#<id>';
+        previewInput.value = `${tag}（锁定）/ ${tag}-a（动态）`;
+      }
+    } else if (wfField === 'label' || wfField === 'when') {
+      state.editingWorkflow.draft[wfField] = el.value;
+    } else if (wfLimit) {
+      const raw = String(el.value ?? '').trim();
+      state.editingWorkflow.draft.limits = state.editingWorkflow.draft.limits || {};
+      if (raw === '') {
+        state.editingWorkflow.draft.limits[wfLimit] = null;
+      } else if (/^\d+$/.test(raw)) {
+        state.editingWorkflow.draft.limits[wfLimit] = Number(raw);
+      } else {
+        state.editingWorkflow.draft.limits[wfLimit] = raw;
+      }
+    }
+    const issues = getWorkflowDraftIssues(
+      state.editingWorkflow.draftId,
+      state.editingWorkflow.draft,
+      state.editingWorkflow.originalId
+    );
+    const submitBtn = document.querySelector('[data-action="commit-workflow"]');
+    if (submitBtn) submitBtn.disabled = issues.length > 0;
+    const slot = document.querySelector('.issues-slot');
+    if (slot) {
+      slot.innerHTML =
+        issues.length > 0
+          ? `<div class="issue-box wf-issue-box">${issues.map((m) => `<div>• ${escapeHtml(m)}</div>`).join('')}</div>`
+          : '';
+    }
+    return;
+  }
+
   if (!el.dataset.draftField || !state.editingAgent) return;
   const f = el.dataset.draftField;
   if (f === '__id') {
@@ -2161,7 +3322,7 @@ async function boot() {
   applyThemeContext(null);
   render();
   try {
-    mcpApp = new App({ name: 'Hybrid Swarm Config', version: '0.4.1' }, {});
+    mcpApp = new App({ name: 'Hybrid Swarm Config', version: '0.5.0' }, {});
     let initialLoaded = false;
     mcpApp.ontoolresult = () => {
       if (state.mcpConnected && initialLoaded && !state.dirty) {

@@ -8,8 +8,10 @@
 
 ## 核心特性
 
-- **内置可视化配置面板（Antigravity 原生 MCP App）**：在 Antigravity 左侧边栏或右侧辅助面板 `+` 菜单中直接打开 **Hybrid Swarm**，无需浏览器、零 `npm install`，自动静默探测本机 CLI 与 Codex 本地模型缓存，交互层直接防呆约束所有规则并原子保存 `profiles.json`（自带「使用说明」页签）。
-- **两层表格驱动配置（`agents` + `tasks`）**：在 `agents` 中统一维护各槽位的 Agent（CLI）与 LLM 模型，在 `tasks` 中配置各阶段（方案编写、只读方案评审、最小测试清单、主力开发、定向测试、测试失败修复、Code Review、审查缺陷修复、上下文压缩、定时监控）的归属。换模型或调整分工只需在可视化配置面板保存或直接编辑 `profiles.json`。
+- **内置可视化配置面板（Antigravity 原生 MCP App）**：在 Antigravity 左侧边栏或右侧辅助面板 `+` 菜单中直接打开 **Hybrid Swarm**，无需浏览器、零 `npm install`，提供「角色编排」「模型池」「工作流」「JSON 预览」「使用说明」五大页签，自动探测本机 CLI 与 Codex 模型缓存，防呆约束所有规则并原子保存 `profiles.json`。
+- **三层表格驱动配置（`agents` + `tasks` + `workflows`）**：
+  - 在 `agents` 中按后端分组维护模型池槽位，在 `tasks` 中配置各阶段的执行者与容灾链。
+  - 在 `workflows` 中按**方案编写（`#plan`）**、**功能开发（`#dev`）**、**BUG 修复（`#fix`）**三大类配置小型 / 中型 / 大型（及自定义）工作流开关与最大轮次上限（`×N` 或 `∞` 无上限），支持无标签全自动选档、`#<id>-a` 动态升降档与 `#<id>` 严格锁定。
 - **有序多 Agent 自动容灾接力（`tasks.<task>.agents: ["agentA", "agentB"]`）**：
   - **启动即故障切换**：若 `agentA` 启动即不可用（如 404、鉴权/配额失败、CLI 未安装），`swarm-worker.mjs` 立即无缝切换到 `agentB`。
   - **中途中断压缩接力**：若 `agentA` 执行到一半中断，自动调用 `tasks.context_compact` 压缩 `agentA` 已完成的进展与当前 Git 修改状态，开启干净新会话交给 `agentB` 继续完成任务。
@@ -103,6 +105,11 @@ cp ~/.gemini/config/plugins/hybrid-swarm/skills/hybrid-swarm/profiles.example.js
   - **`tasks.context_compact` 必须使用外部 CLI 槽位**：上下文压缩是在启动下一轮外部 CLI 前由 `swarm-worker.mjs` 同步调用的，`context_compact.agents` 只能配置外部 CLI 槽位（如 `["agy_tester", "sol"]`）。若希望用 Gemini Helium / Hydrogen 做压缩，请通过 `backend: "agy"` 配置而非 `backend: "antigravity"`。
   - **`tasks.monitor` 必须使用 `antigravity` 原生槽位**：定时监控依赖 Antigravity 内置的 `schedule` 定时器与 `swarm(action="status")` 消息板工具，`monitor.agents` 只能配置 `backend: "antigravity"`。
   - **CLI 专属字段自动忽略**：任务上的 `"sandbox"` 仅作用于 `codex` / `claude`（`agy` 无头模式不读取 `sandbox`）；当任务路由到 `backend: "antigravity"` 原生槽位时会自动安全忽略。
+- **`workflows`（可配置工作流预设与轮次上限）**：
+  - 内置 `plan-s/m/l`（方案编写）、`dev-s/m/l`（功能开发）、`fix-s/m/l`（BUG 修复）共 9 套默认预设（旧版 `profiles.json` 未包含 `workflows` 字段时自动回退至默认预设），可在配置面板「工作流」页签一键启停阶段、新增自定义档位或修改轮次上限。
+  - **轮次上限（`limits`：`null` = `∞`，`1..99` = `×N`）与编译绿灯放行底线**：
+    - `null`（面板显示 `∞`）：循环执行方案评审、测试回归或 Code Review 直至无缺陷。
+    - 正整数 `N`（面板显示 `×N`）：该环节最多执行 `N` 轮。达到 `×N` 上限后**不执行主观熔断拦截**：只要生产代码通过**最小编译/静态检查（`exit 0`）**即正常推进合并收尾，并在最终总结中如实列出残余未通过的边缘测试项；仅当代码无法编译通过（`exit != 0`）时才暂停合并并汇报。
 
 ### 4. 自检配置
 
@@ -116,16 +123,14 @@ node $r tasks   # 实时打印含 Profile(s) 与 Continuity 的 Markdown 路由�
 
 ## 使用方法
 
-`doctor` 通过后，在 Antigravity 中直接用一句 `/swarm` 即可启动：
+`doctor` 通过后，在 Antigravity 中发起 `/swarm` 时支持 **4 级短标签**按需控制工作流档位：
 
-- **完整流水线（方案设计评审 → 最小化测试清单 → 开发 → 定向测试 → Code Review → 修复 → 合并清理）**：
-  ```text
-  /swarm 使用 hybrid-swarm 实现：<你的需求或 Issue>
-  ```
-- **轻量小任务（跳过设计评审阶段）**：
-  ```text
-  /swarm 使用 hybrid-swarm（跳过设计期）修复：<你的 Bug 描述>
-  ```
+| 调用方式 | 示例 | 选档与动态升降档行为 |
+| :--- | :--- | :--- |
+| **不带标签（全自动）** | `/swarm 使用 hybrid-swarm 实现：<需求或 Bug>` | Coordinator 自动识别大类（`plan`/`dev`/`fix`）与初始档位，执行中根据定位/方案爆炸半径**自动动态升降档** |
+| **大类标签（锁大类 + 自动升降档）** | `/swarm #fix <Bug 现象>`<br>`/swarm #dev <功能需求>` | 锁定大类（`#plan` / `#dev` / `#fix`，等价于 `#fix-a`），Coordinator 自动选择初始 S/M/L 档位并支持**执行中动态升降档** |
+| **起跑标签 + `-a`（指定起跑 + 动态升降档）** | `/swarm #fix-s-a <Bug 描述>`<br>`/swarm #dev-l-a <需求>` | 先按你指定的档位起跑；若定位或开发中发现实际体量远超预期或极小，**自动换挡**（已完成阶段绝不重跑） |
+| **精确档位标签（严格锁定）** | `/swarm #fix-s <已知单文件小修>`<br>`/swarm #dev-m <常规需求>` | **全程严格锁定**该工作流配置的阶段开关与 `×N` / `∞` 轮次上限，不擅自增减阶段 |
 
 ### 常用运维命令
 

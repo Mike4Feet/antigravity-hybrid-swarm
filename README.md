@@ -8,8 +8,10 @@ A zero-dependency **Antigravity Plugin** that connects **Antigravity Swarm** wit
 
 ## Features
 
-- **Built-in Visual Config Studio (Antigravity MCP App)**: Open **Hybrid Swarm** directly from Antigravity's left sidebar or side-pane `+` menu to manage your Agent pool and Task routing visually (no browser, zero `npm install`), with automatic CLI/model detection, built-in poka-yoke guardrails, and atomic `profiles.json` saving.
-- **Two-Layer Table-Driven Config (`agents` + `tasks`)**: Define your CLI runtimes / LLMs once under `agents` and route each lifecycle stage (`design_plan`, `plan_review`, `test_design`, `implement`, `test_regression`, `fix_test_failure`, `code_review`, `fix_review_defect`, `context_compact`, `monitor`) under `tasks`. Changing models or reassigning tasks only requires editing `profiles.json` (or saving from the built-in Config Studio).
+- **Built-in Visual Config Studio (Antigravity MCP App)**: Open **Hybrid Swarm** directly from Antigravity's left sidebar or side-pane `+` menu to manage Role Routing, Model Pool, Workflows, JSON Preview, and Quick Guide visually (no browser, zero `npm install`), with automatic CLI/model detection, built-in poka-yoke guardrails, and atomic `profiles.json` saving.
+- **Three-Layer Table-Driven Config (`agents` + `tasks` + `workflows`)**:
+  - Define CLI runtimes / LLMs once under `agents` (grouped by backend) and route each lifecycle stage under `tasks`.
+  - Customize **Plan (`#plan`)**, **Dev (`#dev`)**, and **Bug Fix (`#fix`)** Small / Medium / Large (or custom) workflow pipelines and per-stage round caps (`×N` vs `∞`) under `workflows`, with 4-level `#tag` routing (no-tag auto, `#fix` category-auto, `#fix-s-a` anchored adaptive, and `#fix-s` strict lock).
 - **Ordered Multi-Agent Failover (`tasks.<task>.agents: ["agentA", "agentB"]`)**:
   - **Startup Failover**: If `agentA` is unavailable at startup (HTTP 404, auth/quota limit, missing CLI), `swarm-worker.mjs` immediately switches to `agentB`.
   - **Mid-Run Failover with Compaction**: If `agentA` fails mid-run after making partial progress, `swarm-worker.mjs` automatically runs `tasks.context_compact` to summarize `agentA`'s partial progress and live Git changes, then hands off seamlessly to `agentB` in a fresh session.
@@ -103,6 +105,11 @@ cp ~/.gemini/config/plugins/hybrid-swarm/skills/hybrid-swarm/profiles.example.js
   - **`tasks.context_compact` Requires External CLI Profiles**: Because compaction runs synchronously inside `swarm-worker.mjs` before launching the next CLI session, `context_compact.agents` must only list external CLI profiles (e.g. `["agy_tester", "sol"]`). To use Gemini Helium/Hydrogen for compaction, configure it via `backend: "agy"` rather than `backend: "antigravity"`.
   - **`tasks.monitor` Requires Native Antigravity Profiles**: Because `monitor` relies on Antigravity's built-in `schedule` and `swarm(action="status")` board tools, `monitor.agents` must only use `backend: "antigravity"`.
   - **CLI-Only Task Fields**: Task `"sandbox"` applies only to `codex` / `claude` (`agy` runs headless without `sandbox`) and is safely ignored when a task routes to `backend: "antigravity"`.
+- **`workflows` (Configurable Workflow Presets & Round Caps)**:
+  - Ships with 9 built-in presets (`plan-s/m/l`, `dev-s/m/l`, `fix-s/m/l`; existing `profiles.json` files without `workflows` fall back to built-in defaults automatically). Toggle stages, add custom presets, or set round limits directly in the **Workflows** tab.
+  - **Round Caps (`null` = `∞`, `1..99` = `×N`) & Compile-Green (`exit 0`) Merge Floor**:
+    - `null` (`∞` in UI): iterate `plan_review`, `test_regression`, or `code_review` until zero defects remain.
+    - Integer `N` (`×N` in UI): execute at most `N` rounds. When `×N` is reached, Hybrid Swarm avoids subjective circuit-breakers: as long as production code passes its **minimal compile / static-check gate (`exit 0`)**, it proceeds to merge/wrap-up and transparently reports any residual failing edge tests; merge is halted only if compilation itself fails (`exit != 0`).
 
 ### 4. Validate Your Setup
 
@@ -116,16 +123,14 @@ node $r tasks   # Print the live Markdown routing table
 
 ## Usage
 
-In Antigravity, start a Swarm with a single prompt — Coordinator automatically reads your live `profiles.json` and orchestrates the pipeline:
+In Antigravity, start `/swarm` using any of the **4 orthogonal `#tag` levels** to control workflow selection and dynamic tier-shifting:
 
-- **Full pipeline (design review → minimal test checklist → dev → targeted test → code review → fix → merge & cleanup)**:
-  ```text
-  /swarm Use hybrid-swarm to implement <your feature or issue>
-  ```
-- **Skip design phase (for small bug fixes)**:
-  ```text
-  /swarm Use hybrid-swarm (skip design phase) to fix <bug description>
-  ```
+| Tag Mode | Example | Tier Selection & Adaptive Shifting |
+| :--- | :--- | :--- |
+| **No tag (Full Auto)** | `/swarm Use hybrid-swarm to <feature or bug>` | Coordinator infers category (`plan`/`dev`/`fix`) and starting tier, and **dynamically upgrades/downgrades** mid-run if actual blast radius differs |
+| **Category tag (`#plan` / `#dev` / `#fix`)** | `/swarm #fix <bug symptoms>`<br>`/swarm #dev <feature>` | Locks category (equivalent to `#fix-a`), auto-selects initial S/M/L tier, and allows **dynamic mid-run tier shifting** |
+| **Anchored Adaptive (`#<id>-a`)** | `/swarm #fix-s-a <bug>`<br>`/swarm #dev-l-a <feature>` | Starts from your chosen `<id>` preset, but **dynamically shifts tier** if triage/implementation reveals a larger or smaller blast radius (completed stages never re-run) |
+| **Strict Preset (`#<id>`)** | `/swarm #fix-s <known 1-file fix>`<br>`/swarm #dev-m <feature>` | **Strictly locks** to `<id>`'s configured stages and `×N` / `∞` round caps from start to finish |
 
 ### CLI Commands Reference
 

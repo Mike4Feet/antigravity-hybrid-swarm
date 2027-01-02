@@ -1,14 +1,14 @@
 {
   "name": "hybrid-swarm",
   "displayName": "Hybrid Swarm Orchestrator",
-  "description": "Two-layer (agents + tasks), tri-backend Antigravity Swarm orchestrator bridging Antigravity with Codex CLI, Claude Code CLI, and Antigravity CLI (agy) workers, featuring ordered multi-agent failover, automatic cold-cache context compaction, JIT spawning, live progress tracking, 0-token idle watchdog, and isolated session cleanup.",
-  "version": "0.4.1",
+  "description": "Three-layer (agents + tasks + workflows), tri-backend Antigravity Swarm orchestrator bridging Antigravity with Codex CLI, Claude Code CLI, and Antigravity CLI (agy) workers — featuring configurable #plan/#dev/#fix S/M/L workflows with round caps, ordered multi-agent failover, automatic cold-cache context compaction, JIT spawning, live progress tracking, 0-token idle watchdog, and isolated session cleanup.",
+  "version": "0.5.0",
   "homepage": "https://github.com/Mike4Feet/antigravity-hybrid-swarm",
   "repository": "https://github.com/Mike4Feet/antigravity-hybrid-swarm",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "/swarm 使用 hybrid-swarm 实现：<你的需求或任务目标>",
-    "运行 hybrid-swarm 的 doctor、tasks 和 active 检查配置与运行状态",
-    "查看 hybrid-swarm 的 ledgers 并清理指定 swarm_id 的外部 CLI 临时会话"
+    "/swarm #dev-a 使用 hybrid-swarm 实现：<你的需求或任务目标>",
+    "/swarm #fix-s-a 使用 hybrid-swarm 排查并修复：<缺陷现象或复现步骤>",
+    "运行 hybrid-swarm 的 doctor、tasks 和 active 检查工作流与运行状态"
   ]
 }

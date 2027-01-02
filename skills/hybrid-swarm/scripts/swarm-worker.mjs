@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /**
- * swarm-worker.mjs (v0.4.1)
+ * swarm-worker.mjs (v0.5.0)
  *
- * Zero-dependency tri-backend runner with two-layer (`agents` + `tasks`) routing,
+ * Zero-dependency tri-backend runner with three-layer (`agents` + `tasks` + `workflows`)
+ * routing, configurable `#plan`/`#dev`/`#fix` S/M/L workflow presets & round caps,
  * ordered multi-agent failover (`tasks.<task>.agents: [agentA, agentB]`), and
  * automatic context compaction (`contextContinuity: "auto" | "compact" | "resume"`)
  * bridging Antigravity Swarm to:
@@ -63,6 +64,441 @@ const VALID_CONTINUITY_MODES = new Set(['auto', 'compact', 'resume', 'fresh']);
 const DEFAULT_COMPACTOR_TASK = 'context_compact';
 const DEFAULT_COMPACT_TTL_SEC = 300;
 const DEFAULT_COMPACT_MIN_TOKENS = 40000;
+
+const WORKFLOW_ID_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const RESERVED_WORKFLOW_IDS = new Set(['plan', 'dev', 'fix', 'auto', 'a']);
+const VALID_WORKFLOW_CATEGORIES = new Set(['plan', 'dev', 'fix']);
+const VALID_WORKFLOW_TIERS = new Set(['s', 'm', 'l', 'custom']);
+const VALID_BUG_TRIAGE_MODES = new Set(['off', 'on_demand', 'always']);
+const VALID_WORKFLOW_STAGE_KEYS = new Set([
+  'bugTriage',
+  'designPlan',
+  'planReview',
+  'testDesign',
+  'implement',
+  'testRegression',
+  'codeReview',
+  'monitor',
+]);
+const VALID_WORKFLOW_LIMIT_KEYS = new Set(['planReview', 'testRegression', 'codeReview']);
+
+const DEFAULT_WORKFLOWS = Object.freeze({
+  'plan-s': {
+    label: '小型（快速草案）',
+    category: 'plan',
+    tier: 's',
+    enabled: true,
+    when: '单模块轻量设计或思路草拟，直出方案不跑独立评审',
+    stages: {
+      bugTriage: 'off',
+      designPlan: true,
+      planReview: false,
+      testDesign: false,
+      implement: false,
+      testRegression: false,
+      codeReview: false,
+      monitor: false,
+    },
+    limits: { planReview: null, testRegression: null, codeReview: null },
+  },
+  'plan-m': {
+    label: '中型（单轮审定）',
+    category: 'plan',
+    tier: 'm',
+    enabled: true,
+    when: '常规功能方案设计，经 1 轮独立评审与修订定稿即收尾',
+    stages: {
+      bugTriage: 'off',
+      designPlan: true,
+      planReview: true,
+      testDesign: false,
+      implement: false,
+      testRegression: false,
+      codeReview: false,
+      monitor: false,
+    },
+    limits: { planReview: 1, testRegression: null, codeReview: null },
+  },
+  'plan-l': {
+    label: '大型（深度评审 + 测试清单）',
+    category: 'plan',
+    tier: 'l',
+    enabled: true,
+    when: '跨模块架构、协议变更或高风险改造方案，评审至无缺陷并同步产出最小测试清单',
+    stages: {
+      bugTriage: 'off',
+      designPlan: true,
+      planReview: true,
+      testDesign: true,
+      implement: false,
+      testRegression: false,
+      codeReview: false,
+      monitor: false,
+    },
+    limits: { planReview: null, testRegression: null, codeReview: null },
+  },
+  'dev-s': {
+    label: '小型（轻量直改）',
+    category: 'dev',
+    tier: 's',
+    enabled: true,
+    when: '<=2 个文件、边界清晰的小功能或局部调整，跳过方案与测试清单直奔开发',
+    stages: {
+      bugTriage: 'on_demand',
+      designPlan: false,
+      planReview: false,
+      testDesign: false,
+      implement: true,
+      testRegression: true,
+      codeReview: true,
+      monitor: false,
+    },
+    limits: { planReview: 1, testRegression: 2, codeReview: 1 },
+  },
+  'dev-m': {
+    label: '中型（标准开发）',
+    category: 'dev',
+    tier: 'm',
+    enabled: true,
+    when: '单仓多文件（约 3-8 个文件）常规需求，产出方案与测试清单后开发，省去多轮方案评审',
+    stages: {
+      bugTriage: 'on_demand',
+      designPlan: true,
+      planReview: false,
+      testDesign: true,
+      implement: true,
+      testRegression: true,
+      codeReview: true,
+      monitor: true,
+    },
+    limits: { planReview: 1, testRegression: 3, codeReview: 1 },
+  },
+  'dev-l': {
+    label: '大型（全链路开发）',
+    category: 'dev',
+    tier: 'l',
+    enabled: true,
+    when: '跨模块/跨层架构、协议扩展或多批次大体量开发，执行完整评审与回归闭环',
+    stages: {
+      bugTriage: 'on_demand',
+      designPlan: true,
+      planReview: true,
+      testDesign: true,
+      implement: true,
+      testRegression: true,
+      codeReview: true,
+      monitor: true,
+    },
+    limits: { planReview: 2, testRegression: null, codeReview: null },
+  },
+  'fix-s': {
+    label: '小型（已知快修）',
+    category: 'fix',
+    tier: 's',
+    enabled: true,
+    when: '根因位置已知或单文件局部小修，跳过前置定位、方案与测试清单快速修复',
+    stages: {
+      bugTriage: 'on_demand',
+      designPlan: false,
+      planReview: false,
+      testDesign: false,
+      implement: true,
+      testRegression: true,
+      codeReview: true,
+      monitor: false,
+    },
+    limits: { planReview: 1, testRegression: 2, codeReview: 1 },
+  },
+  'fix-m': {
+    label: '中型（定位修复）',
+    category: 'fix',
+    tier: 'm',
+    enabled: true,
+    when: '根因未知的常规缺陷，先执行根因定位，跳过方案与测试清单直接修复验证',
+    stages: {
+      bugTriage: 'always',
+      designPlan: false,
+      planReview: false,
+      testDesign: false,
+      implement: true,
+      testRegression: true,
+      codeReview: true,
+      monitor: true,
+    },
+    limits: { planReview: 1, testRegression: 3, codeReview: 1 },
+  },
+  'fix-l': {
+    label: '大型（疑难重修）',
+    category: 'fix',
+    tier: 'l',
+    enabled: true,
+    when: '跨模块状态机、并发时序或协议级疑难缺陷，定位后需先制定并评审修复方案再动刀',
+    stages: {
+      bugTriage: 'always',
+      designPlan: true,
+      planReview: true,
+      testDesign: true,
+      implement: true,
+      testRegression: true,
+      codeReview: true,
+      monitor: true,
+    },
+    limits: { planReview: 1, testRegression: null, codeReview: 2 },
+  },
+});
+
+function normalizeBugTriageMode(val) {
+  if (val === undefined || val === false) return 'off';
+  if (val === true) return 'always';
+  return typeof val === 'string' ? val.trim().toLowerCase() : '';
+}
+
+function validateWorkflowId(wfId, lang = 'en') {
+  const id = String(wfId ?? '');
+  const zh = lang === 'zh';
+  if (id.length < 2 || id.length > 32 || !WORKFLOW_ID_RE.test(id)) {
+    return zh
+      ? `工作流 ID "${id}" 仅支持 2-32 位小写字母、数字和单连字符（如 fix-s、dev-hotfix）`
+      : `workflow ID "${id}" must be 2-32 chars of lowercase letters, digits, and single hyphens`;
+  }
+  if (RESERVED_WORKFLOW_IDS.has(id)) {
+    return zh
+      ? `工作流 ID "${id}" 为系统保留大类/关键字（plan / dev / fix / auto / a）`
+      : `workflow ID "${id}" is a reserved category/keyword (plan / dev / fix / auto / a)`;
+  }
+  if (id.endsWith('-a') || id.endsWith('-auto')) {
+    return zh
+      ? `工作流 ID "${id}" 不能以 "-a" 或 "-auto" 结尾（该后缀专用于动态升降档标签 #<id>-a）`
+      : `workflow ID "${id}" must not end with "-a" or "-auto" (reserved for adaptive tag #<id>-a)`;
+  }
+  return null;
+}
+
+function normalizeWorkflowEntry(raw = {}) {
+  const stages = raw?.stages && typeof raw.stages === 'object' && !Array.isArray(raw.stages) ? raw.stages : {};
+  const limits = raw?.limits && typeof raw.limits === 'object' && !Array.isArray(raw.limits) ? raw.limits : {};
+  const bugTriage = normalizeBugTriageMode(stages.bugTriage);
+  const designPlan = Boolean(stages.designPlan);
+  const implement = Boolean(stages.implement);
+  return {
+    label: typeof raw?.label === 'string' ? raw.label.trim() : '',
+    category: typeof raw?.category === 'string' ? raw.category.trim().toLowerCase() : 'dev',
+    tier: typeof raw?.tier === 'string' && raw.tier.trim() ? raw.tier.trim().toLowerCase() : 'custom',
+    enabled: raw?.enabled !== false,
+    when: typeof raw?.when === 'string' ? raw.when.trim() : '',
+    stages: {
+      bugTriage: VALID_BUG_TRIAGE_MODES.has(bugTriage) ? bugTriage : 'off',
+      designPlan,
+      planReview: designPlan ? Boolean(stages.planReview) : false,
+      testDesign: Boolean(stages.testDesign),
+      implement,
+      testRegression: implement ? Boolean(stages.testRegression) : false,
+      codeReview: implement ? Boolean(stages.codeReview) : false,
+      monitor: Boolean(stages.monitor),
+    },
+    limits: {
+      planReview: limits.planReview === null || limits.planReview === undefined ? null : limits.planReview,
+      testRegression:
+        limits.testRegression === null || limits.testRegression === undefined ? null : limits.testRegression,
+      codeReview: limits.codeReview === null || limits.codeReview === undefined ? null : limits.codeReview,
+    },
+  };
+}
+
+function resolveWorkflows(profilesConfig) {
+  const src =
+    profilesConfig && profilesConfig.workflows !== undefined ? profilesConfig.workflows : DEFAULT_WORKFLOWS;
+  if (!src || typeof src !== 'object' || Array.isArray(src)) {
+    return {};
+  }
+  const out = {};
+  for (const [id, raw] of Object.entries(src)) {
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      out[id] = normalizeWorkflowEntry(raw);
+    }
+  }
+  return out;
+}
+
+function validateWorkflowsConfig(workflows, tasksMap = null, { lang = 'en' } = {}) {
+  const errors = [];
+  const warnings = [];
+  const zh = lang === 'zh';
+
+  if (workflows === undefined) {
+    return { ok: true, errors, warnings };
+  }
+  if (!workflows || typeof workflows !== 'object' || Array.isArray(workflows)) {
+    errors.push(zh ? '顶层 "workflows" 必须是 JSON Object' : 'top-level "workflows" must be a JSON object');
+    return { ok: false, errors, warnings };
+  }
+
+  const entries = Object.entries(workflows);
+  if (entries.length === 0) {
+    errors.push(zh ? '"workflows" 至少需要保留 1 条工作流' : '"workflows" must define at least 1 workflow');
+    return { ok: false, errors, warnings };
+  }
+
+  let enabledCount = 0;
+  for (const [wfId, wf] of entries) {
+    const idErr = validateWorkflowId(wfId, lang);
+    if (idErr) errors.push(idErr);
+
+    if (!wf || typeof wf !== 'object' || Array.isArray(wf)) {
+      errors.push(zh ? `工作流 "${wfId}" 配置必须是对象` : `workflow "${wfId}" must be an object`);
+      continue;
+    }
+    if (typeof wf.label !== 'string' || !wf.label.trim()) {
+      errors.push(zh ? `工作流 "${wfId}" 缺少名称 (label)` : `workflow "${wfId}" is missing a non-empty "label"`);
+    }
+    const cat = typeof wf.category === 'string' ? wf.category.trim().toLowerCase() : '';
+    if (!VALID_WORKFLOW_CATEGORIES.has(cat)) {
+      errors.push(
+        zh
+          ? `工作流 "${wfId}" 的 category 无效："${wf.category ?? ''}"（应为 plan / dev / fix）`
+          : `workflow "${wfId}" has invalid category "${wf.category ?? ''}" (expected plan|dev|fix)`
+      );
+    }
+    if (wf.tier !== undefined) {
+      const tier = typeof wf.tier === 'string' ? wf.tier.trim().toLowerCase() : '';
+      if (!VALID_WORKFLOW_TIERS.has(tier)) {
+        errors.push(
+          zh
+            ? `工作流 "${wfId}" 的 tier 无效："${wf.tier}"（应为 s / m / l / custom）`
+            : `workflow "${wfId}" has invalid tier "${wf.tier}" (expected s|m|l|custom)`
+        );
+      }
+    }
+    if (wf.enabled !== undefined && typeof wf.enabled !== 'boolean') {
+      errors.push(
+        zh ? `工作流 "${wfId}" 的 enabled 必须是布尔值` : `workflow "${wfId}" "enabled" must be a boolean`
+      );
+    }
+    if (wf.enabled !== false) enabledCount++;
+    if (wf.when !== undefined && typeof wf.when !== 'string') {
+      errors.push(zh ? `工作流 "${wfId}" 的 when 必须是字符串` : `workflow "${wfId}" "when" must be a string`);
+    }
+
+    if (!wf.stages || typeof wf.stages !== 'object' || Array.isArray(wf.stages)) {
+      errors.push(
+        zh ? `工作流 "${wfId}" 缺少 stages 阶段配置对象` : `workflow "${wfId}" is missing "stages" object`
+      );
+      continue;
+    }
+    for (const sk of Object.keys(wf.stages)) {
+      if (!VALID_WORKFLOW_STAGE_KEYS.has(sk)) {
+        errors.push(
+          zh
+            ? `工作流 "${wfId}" 包含未知阶段字段 stages.${sk}`
+            : `workflow "${wfId}" has unknown stage key "stages.${sk}"`
+        );
+      }
+    }
+    const btMode = normalizeBugTriageMode(wf.stages.bugTriage);
+    if (!VALID_BUG_TRIAGE_MODES.has(btMode)) {
+      errors.push(
+        zh
+          ? `工作流 "${wfId}" 的 stages.bugTriage 无效："${wf.stages.bugTriage}"（应为 off / on_demand / always）`
+          : `workflow "${wfId}" has invalid stages.bugTriage "${wf.stages.bugTriage}" (expected off|on_demand|always)`
+      );
+    }
+    for (const bk of [
+      'designPlan',
+      'planReview',
+      'testDesign',
+      'implement',
+      'testRegression',
+      'codeReview',
+      'monitor',
+    ]) {
+      if (wf.stages[bk] !== undefined && typeof wf.stages[bk] !== 'boolean') {
+        errors.push(
+          zh
+            ? `工作流 "${wfId}" 的 stages.${bk} 必须是布尔值`
+            : `workflow "${wfId}" "stages.${bk}" must be a boolean`
+        );
+      }
+    }
+
+    const hasDesign = wf.stages.designPlan === true;
+    const hasImpl = wf.stages.implement === true;
+    if (!hasDesign && !hasImpl && btMode !== 'always') {
+      errors.push(
+        zh
+          ? `工作流 "${wfId}" 至少需开启「方案」、「开发」或「前置必跑定位」之一`
+          : `workflow "${wfId}" must enable at least one of designPlan, implement, or bugTriage="always"`
+      );
+    }
+    if (wf.stages.planReview === true && !hasDesign) {
+      errors.push(
+        zh
+          ? `工作流 "${wfId}" 开启了「方案评审」，必须同时开启「方案」阶段`
+          : `workflow "${wfId}" enables planReview without designPlan`
+      );
+    }
+    if ((wf.stages.testRegression === true || wf.stages.codeReview === true) && !hasImpl) {
+      errors.push(
+        zh
+          ? `工作流 "${wfId}" 开启了「测试回归」或「Code Review」，必须同时开启「开发」阶段`
+          : `workflow "${wfId}" enables testRegression or codeReview without implement`
+      );
+    }
+
+    if (wf.limits !== undefined) {
+      if (!wf.limits || typeof wf.limits !== 'object' || Array.isArray(wf.limits)) {
+        errors.push(zh ? `工作流 "${wfId}" 的 limits 必须是对象` : `workflow "${wfId}" "limits" must be an object`);
+      } else {
+        for (const [lk, rawLim] of Object.entries(wf.limits)) {
+          if (!VALID_WORKFLOW_LIMIT_KEYS.has(lk)) {
+            errors.push(
+              zh
+                ? `工作流 "${wfId}" 包含未知轮次字段 limits.${lk}`
+                : `workflow "${wfId}" has unknown limit key "limits.${lk}"`
+            );
+            continue;
+          }
+          if (rawLim === null || rawLim === undefined) continue;
+          const validInt = typeof rawLim === 'number' && Number.isInteger(rawLim) && rawLim >= 1 && rawLim <= 99;
+          if (!validInt) {
+            errors.push(
+              zh
+                ? `工作流 "${wfId}" 的 limits.${lk} 必须是 1-99 的正整数或 null（代表 ∞）`
+                : `workflow "${wfId}" limits.${lk} must be an integer in 1..99 or null (infinite)`
+            );
+          }
+        }
+      }
+    }
+
+    if (tasksMap && typeof tasksMap === 'object' && wf.enabled !== false) {
+      const neededTasks = [];
+      if (btMode !== 'off') neededTasks.push('bug_triage');
+      if (hasDesign) neededTasks.push('design_plan');
+      if (wf.stages.planReview === true) neededTasks.push('plan_review', 'plan_refine');
+      if (wf.stages.testDesign === true) neededTasks.push('test_design');
+      if (hasImpl) neededTasks.push('implement');
+      if (wf.stages.testRegression === true) neededTasks.push('test_regression', 'fix_test_failure');
+      if (wf.stages.codeReview === true) neededTasks.push('code_review', 'fix_review_defect');
+      if (wf.stages.monitor === true) neededTasks.push('monitor');
+      const missingTasks = neededTasks.filter((t) => !tasksMap[t]);
+      if (missingTasks.length > 0) {
+        warnings.push(
+          zh
+            ? `工作流 "${wfId}" 启用了尚未在 tasks 中定义的角色：${missingTasks.join(', ')}`
+            : `workflow "${wfId}" references stage task(s) missing from tasks: ${missingTasks.join(', ')}`
+        );
+      }
+    }
+  }
+
+  if (enabledCount === 0) {
+    errors.push(
+      zh ? '至少需要启用 (enabled: true) 1 条工作流' : 'at least 1 workflow must be enabled (enabled: true)'
+    );
+  }
+
+  return { ok: errors.length === 0, errors, warnings };
+}
 
 const DEFAULT_AGY_API_KEY_ENVS = ['SWARM_AGY_API_KEY', 'GEMINI_API_KEY'];
 const DEFAULT_AGY_BASE_URL_ENVS = ['SWARM_AGY_BASE_URL', 'GOOGLE_GEMINI_BASE_URL'];
@@ -3724,11 +4160,84 @@ function renderRoutingTableMarkdown(profilesConfig) {
   return rows.join('\n');
 }
 
+function formatLimitBadge(val) {
+  return val === null || val === undefined ? '∞' : `×${val}`;
+}
+
+function formatWorkflowPipelineSummary(wf) {
+  const s = wf.stages || {};
+  const lim = wf.limits || {};
+  const steps = [];
+  if (s.bugTriage === 'always') {
+    steps.push('`bug_triage`');
+  }
+  if (s.designPlan) {
+    steps.push('`design_plan`');
+    if (s.planReview) {
+      steps.push(`\`plan_review\`↔\`plan_refine\` (\`${formatLimitBadge(lim.planReview)}\`)`);
+    }
+  }
+  if (s.testDesign) {
+    steps.push('`test_design`');
+  }
+  if (s.implement) {
+    steps.push('`implement`');
+    if (s.testRegression) {
+      const triageNote = s.bugTriage === 'on_demand' ? ', `bug_triage` on-fail' : '';
+      steps.push(`\`test_regression\` (\`${formatLimitBadge(lim.testRegression)}\`${triageNote})`);
+    }
+    if (s.codeReview) {
+      steps.push(`\`code_review\` (\`${formatLimitBadge(lim.codeReview)}\`)`);
+    }
+  }
+  return steps.join(' → ') || '(no stages)';
+}
+
+function renderWorkflowsTableMarkdown(profilesConfig) {
+  const workflows = resolveWorkflows(profilesConfig);
+  const catTitles = {
+    plan: 'Plan',
+    dev: 'Dev',
+    fix: 'Fix',
+  };
+  const catOrder = ['plan', 'dev', 'fix'];
+  const tierRank = { s: 0, m: 1, l: 2, custom: 3 };
+
+  const enabledEntries = Object.entries(workflows)
+    .filter(([, wf]) => wf.enabled !== false)
+    .sort(([, a], [, b]) => {
+      const ca = catOrder.indexOf(a.category);
+      const cb = catOrder.indexOf(b.category);
+      if (ca !== cb) return (ca === -1 ? 99 : ca) - (cb === -1 ? 99 : cb);
+      return (tierRank[a.tier] ?? 9) - (tierRank[b.tier] ?? 9);
+    });
+
+  const rows = [
+    '| Category | Tag (`#<id>` strict / `#<id>-a` adaptive) | Tier | Name | Active Pipeline & Round Caps (`∞` = until clean; `×N` = compile-green `exit 0` floor) | Monitor | Auto-Match Rule |',
+    '| :--- | :--- | :--- | :--- | :--- | :--- | :--- |',
+  ];
+
+  for (const [id, wf] of enabledEntries) {
+    const cat = catTitles[wf.category] || wf.category;
+    const tierLabel = (wf.tier || 'custom').toUpperCase();
+    const pipeline = formatWorkflowPipelineSummary(wf);
+    const mon = wf.stages?.monitor ? '`On`' : '`Off`';
+    rows.push(
+      `| **${escapeMdCell(cat)}** | \`#${escapeMdCell(id)}\` | \`${escapeMdCell(tierLabel)}\` | ${escapeMdCell(wf.label)} | ${pipeline} | ${mon} | ${escapeMdCell(wf.when || '-')} |`
+    );
+  }
+  return rows.join('\n');
+}
+
 function cmdTasks(profilesPath, profilesConfig) {
   console.log(`Profiles file:      ${profilesPath}`);
   console.log(`Context continuity: ${formatContinuitySummary(profilesConfig)}`);
   console.log('');
+  console.log('Task Routing:');
   console.log(renderRoutingTableMarkdown(profilesConfig));
+  console.log('');
+  console.log('Workflow Presets (Category-auto tags: `#plan` `#dev` `#fix` | Full-auto: omit tag):');
+  console.log(renderWorkflowsTableMarkdown(profilesConfig));
   const aliases = profilesConfig.roleAliases || {};
   if (Object.keys(aliases).length > 0) {
     console.log('');
@@ -4342,6 +4851,25 @@ function cmdDoctor(profilesPath, profilesConfig) {
     healthy = false;
   }
 
+  console.log('');
+  console.log('workflows validation:');
+  const wfVal = validateWorkflowsConfig(profilesConfig.workflows, profilesConfig.tasks, { lang: 'en' });
+  for (const err of wfVal.errors) {
+    console.log(`  - ERROR: ${err}`);
+  }
+  for (const warn of wfVal.warnings) {
+    console.log(`  - WARN: ${warn}`);
+  }
+  if (wfVal.ok) {
+    const resolvedWfs = resolveWorkflows(profilesConfig);
+    const totalWf = Object.keys(resolvedWfs).length;
+    const enabledWf = Object.values(resolvedWfs).filter((w) => w.enabled !== false).length;
+    const srcNote = profilesConfig.workflows === undefined ? ' (built-in defaults)' : '';
+    console.log(`  - OK (${enabledWf}/${totalWf} workflows enabled${srcNote})`);
+  } else {
+    healthy = false;
+  }
+
   process.exit(healthy ? 0 : 1);
 }
 
@@ -4450,6 +4978,16 @@ export {
   VALID_CONTINUITY_MODES,
   DEFAULT_COMPACT_TTL_SEC,
   DEFAULT_COMPACT_MIN_TOKENS,
+  DEFAULT_WORKFLOWS,
+  VALID_WORKFLOW_CATEGORIES,
+  VALID_WORKFLOW_TIERS,
+  VALID_BUG_TRIAGE_MODES,
+  validateWorkflowId,
+  normalizeWorkflowEntry,
+  resolveWorkflows,
+  validateWorkflowsConfig,
+  formatWorkflowPipelineSummary,
+  renderWorkflowsTableMarkdown,
   resolveAgentConfig,
   resolveTaskAgentNames,
   resolveExecutionPlan,

@@ -18,10 +18,13 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 import {
+  DEFAULT_WORKFLOWS,
   VALID_CONTINUITY_MODES,
   resolveAgentConfig,
   resolveSpawnTarget,
   resolveTaskAgentNames,
+  resolveWorkflows,
+  validateWorkflowsConfig,
 } from '../skills/hybrid-swarm/scripts/swarm-worker.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -157,6 +160,10 @@ function validateConfig(config) {
       errors.push(`roleAliases.${alias} 指向不存在的角色 "${target}"`);
     }
   }
+
+  const wfVal = validateWorkflowsConfig(config.workflows, config.tasks, { lang: 'zh' });
+  errors.push(...wfVal.errors);
+  warnings.push(...wfVal.warnings);
 
   return { ok: errors.length === 0, errors, warnings };
 }
@@ -294,6 +301,7 @@ function saveConfigAtomic(config, { profilesPath = DEFAULT_PROFILES_PATH } = {})
     savedAt: new Date().toISOString(),
     agentCount: Object.keys(config.agents || {}).length,
     taskCount: Object.keys(config.tasks || {}).length,
+    workflowCount: Object.keys(resolveWorkflows(config)).length,
     warnings: validation.warnings,
   };
 }
@@ -303,7 +311,7 @@ const TOOLS = [
     name: 'open_config',
     title: 'Hybrid Swarm',
     description:
-      'Open the Hybrid Swarm visual configuration studio to manage agent profiles, task routing, failover chains, and profiles.json.',
+      'Open the Hybrid Swarm visual configuration studio to manage agent profiles, task routing, failover chains, #plan/#dev/#fix workflows, and profiles.json.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -383,7 +391,7 @@ function handleRequest(req) {
         },
         serverInfo: {
           name: 'hybrid-swarm-config',
-          version: '0.4.1',
+          version: '0.5.0',
         },
       });
       return;
@@ -447,11 +455,13 @@ function handleRequest(req) {
         const hasProfiles = fs.existsSync(DEFAULT_PROFILES_PATH);
         let agentCount = 0;
         let taskCount = 0;
+        let workflowCount = Object.keys(DEFAULT_WORKFLOWS).length;
         try {
           const p = hasProfiles ? DEFAULT_PROFILES_PATH : DEFAULT_EXAMPLE_PATH;
           const parsed = JSON.parse(stripBom(fs.readFileSync(p, 'utf8')));
           agentCount = Object.keys(parsed?.agents || {}).length;
           taskCount = Object.keys(parsed?.tasks || {}).length;
+          workflowCount = Object.keys(resolveWorkflows(parsed)).length;
         } catch {
           // ignore
         }
@@ -459,7 +469,7 @@ function handleRequest(req) {
           content: [
             {
               type: 'text',
-              text: `Opened Hybrid Swarm Config Studio (${hasProfiles ? 'profiles.json' : 'new from profiles.example.json'}, ${agentCount} agents, ${taskCount} tasks).`,
+              text: `Opened Hybrid Swarm Config Studio (${hasProfiles ? 'profiles.json' : 'new from profiles.example.json'}, ${agentCount} agents, ${taskCount} tasks, ${workflowCount} workflows).`,
             },
           ],
           structuredContent: {
@@ -467,6 +477,7 @@ function handleRequest(req) {
             hasProfilesFile: hasProfiles,
             agentCount,
             taskCount,
+            workflowCount,
           },
         });
         return;
@@ -489,7 +500,7 @@ function handleRequest(req) {
             {
               type: 'text',
               text: res.ok
-                ? `Saved profiles.json (${res.agentCount} agents, ${res.taskCount} tasks).`
+                ? `Saved profiles.json (${res.agentCount} agents, ${res.taskCount} tasks, ${res.workflowCount} workflows).`
                 : `Validation failed: ${(res.errors || []).join('; ')}`,
             },
           ],
